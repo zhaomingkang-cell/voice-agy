@@ -2,40 +2,51 @@
 
 ## 项目概述
 
-`voice-agy` 是面向 Antigravity 的全局自动语音播报插件与原生 macOS 菜单栏控制中心：
-- **生命周期 Hook**：通过 `~/.gemini/config/hooks.json` 注册 `Stop`（正常回复结束 `NO_TOOL_CALL` 时后台异步播报）与 `PreInvocation`（新对话开始时立刻打断未播完语音）。
-- **多引擎 TTS 后端**：Python 3.12+（`uv` 管理），支持 `edge-tts`（免费微软神经语音，按句并发流水线合成）与 `macos-say`（离线零延迟，百分比语速自动换算 WPM），引擎分发集中在 `ENGINE_HANDLERS` 便于后续扩展。
-- **原生菜单栏控制中心**：单文件 SwiftUI `MenuBarExtra` 应用（`menubar/VoiceAgyBar.swift`），打包为 `dist/VoiceAgyBar.app`（`LSUIElement = true` 不占 Dock），并通过 `~/Library/LaunchAgents/com.voice-agy.menubar.plist` 开机自启。
+`voice-agy` 是面向 Antigravity 的**纯原生 Swift 单体轻应用**（零第三方依赖），同时提供常驻 macOS 菜单栏控制中心、本地 Unix Socket 守护服务、无头 CLI 与毫秒级生命周期 Hook：
+- **生命周期 Hook**：通过 `~/.gemini/config/hooks.json` 调用 `voice-agy hook`：
+  - `Stop`：`NO_TOOL_CALL` 正常回复结束时尾部倒序读取 `transcript.jsonl` 并异步播报；`ERROR` / 达上限时简短语音提醒。
+  - `PreToolUse`（`matcher: "ask_question"`）：AI 提问等待用户确认时语音提醒。
+  - `PreInvocation`：仅当 `invocationNum == 0`（用户开启新回合）时立刻打断未播完语音，避免工具调用期间频繁触发。
+- **双免费引擎**：
+  - **Edge-TTS**（原生 `URLSessionWebSocketTask` 流式合成 + v2 `Sec-MS-GEC` DRM + 短首句优先分块并发预取 + `AVAudioPlayer` 内存播放，动态拉取缓存全量音色，支持短超时直连回退与自动降级）。
+  - **macOS 原生**（`AVSpeechSynthesizer` 离线零延迟，动态扫描标准/增强/高阶系统语音，支持一键跳转系统设置下载免费增强中文语音）。
+- **单二进制入口**：`dist/VoiceAgy.app/Contents/MacOS/VoiceAgy` 无参数启动即常驻菜单栏（`LSUIElement = true`）；带子命令（`hook` / `on` / `off` / `stop` / `pause` / `replay` / `status` / `voices` 等）则走无头 CLI，完全不初始化 AppKit。
 
 ## 目录结构
 
 ```text
-src/voice_agy/
-  config.py      # 全局配置读写 (~/.config/voice-agy/state.json & player.pid)
-  cleaner.py     # Markdown 清洗（去代码块/表格/URL/排版符、按句截断）
-  transcript.py  # Antigravity transcript.jsonl 解析（支持 truncated_fields 回退 transcript_full.jsonl）
-  player.py      # 异步多引擎播放器、按句流水线合成、进程组 PID 防重叠打断
-  hook.py        # Antigravity Stop / PreInvocation Hook 入口（stdout 恒输出 JSON）
-  cli.py         # 全局控制命令 voice-agy
-menubar/
-  VoiceAgyBar.swift  # SwiftUI 原生菜单栏弹窗（与 state.json 双向同步）
-  build_menubar.sh   # 使用 swiftc -O 编译打包 dist/VoiceAgyBar.app
-tests/
-  test_cleaner.py
-  test_transcript.py
-  test_hook.py
-  test_player.py
+Package.swift
+Sources/
+  VoiceAgyCore/
+    Config.swift        # VoiceConfig 持久化 (~/.config/voice-agy/state.json) 与路径解析
+    Cleaner.swift       # 口语化 Markdown 清洗、3 种播报模式与短首句分块
+    Transcript.swift    # transcript.jsonl 尾部倒序读取与 truncated_fields 回退
+    EdgeDRM.swift       # Edge-TTS v2 Sec-MS-GEC (CS64 + SHA-256) 与时钟校准
+    EdgeTTS.swift       # 原生 WebSocket 流式合成、全量音色拉取缓存与超时控制
+    SpeechEngine.swift  # AVAudioPlayer / AVSpeechSynthesizer 统一播报与暂停/重播
+    HookHandler.swift   # Stop / PreToolUse / PreInvocation 纯函数分发
+    IPC.swift           # POSIX Unix Domain Socket (~/.config/voice-agy/daemon.sock)
+  VoiceAgyApp/
+    main.swift          # 统一分发无头 CLI / Hook 与菜单栏 App
+    CLI.swift           # voice-agy 命令行接口
+    AppStore.swift      # 状态管理、IPC 服务端与开机自启
+    MenuBarView.swift   # 320pt 紧凑双标签菜单栏弹窗（控制 / 设置）
+Tests/
+  VoiceAgyCoreTests/
+    VoiceAgyCoreTests.swift
+scripts/
+  build_app.sh          # swift build -c release 打包 dist/VoiceAgy.app 并软链 ~/.local/bin/voice-agy
 ```
 
 ## 常用开发与验证命令
 
-- **同步依赖与运行测试**：`uv sync && uv run pytest -v`
-- **重装全局 CLI**：`uv tool install --editable . --force`
-- **重新编译并重启菜单栏 App**：`./menubar/build_menubar.sh && voice-agy bar stop && voice-agy bar`
-- **查看状态与试听**：`voice-agy status` / `voice-agy test "测试语音"`
+- **运行单元测试**：`swift test`
+- **构建发布版 App 并安装 CLI 软链**：`./scripts/build_app.sh`
+- **重启菜单栏图标**：`voice-agy bar stop && voice-agy bar`
+- **查看状态 / 刷新音色 / 试听**：`voice-agy status` / `voice-agy voices --refresh` / `voice-agy test "测试语音"`
 
 ## 修改约定
 
-- **Hook 绝不阻塞**：`hook.py` 必须快速返回 `{}` 到 stdout，所有音频合成与播放必须在独立会话子进程（`start_new_session=True`）中异步执行；异常捕获后记录到 `~/.config/voice-agy/last_error.log`，不得抛出非零退出码影响 Antigravity 主循环。
-- **配置字段兼容**：`~/.config/voice-agy/state.json` 由 Python（`config.py`）和 Swift（`VoiceAgyBar.swift`）共同读写，增删字段时必须两边同步更新并保持向后兼容默认值。
-- **构建产物不入库**：`dist/`、`.venv/`、`.pytest_cache/` 已在 `.gitignore` 中忽略；修改 Swift 源码后需运行 `./menubar/build_menubar.sh` 重新生成本地 App。
+- **Hook 绝不阻塞**：`voice-agy hook` 必须毫秒级向 stdout 输出 `{}\n` 并以 `0` 退出；IPC 超时（250–350ms）时直接退回后台子进程播报，异常写入 `~/.config/voice-agy/last_error.log`。
+- **配置向后兼容**：`~/.config/voice-agy/state.json` 增删字段时必须保留默认值，兼容旧版 snake_case 键名。
+- **零外部依赖与隐私安全**：仅使用 macOS 系统框架，不引入第三方包；提交前确保仓库内无真实用户名、私人路径、邮箱或密钥。
