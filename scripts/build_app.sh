@@ -12,6 +12,7 @@ cd "$ROOT_DIR"
 swift build -c release
 
 mkdir -p "$MACOS_DIR" "$LOCAL_BIN_DIR"
+rm -f "$MACOS_DIR/VoiceAgy"
 cp "$BIN_SRC" "$MACOS_DIR/VoiceAgy"
 chmod +x "$MACOS_DIR/VoiceAgy"
 
@@ -42,6 +43,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
+codesign --force --sign - "$APP_DIR"
 ln -sf "$MACOS_DIR/VoiceAgy" "$LOCAL_BIN_DIR/voice-agy"
 echo "Built $APP_DIR"
 echo "Linked $LOCAL_BIN_DIR/voice-agy -> $MACOS_DIR/VoiceAgy"

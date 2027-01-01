@@ -232,4 +232,580 @@ struct VoiceAgyCoreTests {
         let resp = IPCClient.send(IPCRequest(cmd: "ping"), socketURL: sockURL, timeoutMs: 800)
         #expect(resp == IPCResponse(ok: true, state: "idle", message: "echo:ping"))
     }
+
+    // MARK: - Phase 1: Config, IPC, Hook Events, Scene DND, Queue
+
+    @Test("Legacy config gets Phase 1 defaults and clamps bannerDuration")
+    func configPhase1DefaultsAndRoundTrip() throws {
+        let legacyJSON = """
+        {
+          "enabled": true,
+          "engine": "edge-tts",
+          "voice": "zh-CN-XiaoxiaoNeural",
+          "banner_duration": 99
+        }
+        """
+        let decoded = try JSONDecoder().decode(VoiceConfig.self, from: Data(legacyJSON.utf8))
+        #expect(decoded.queueBehavior == .queue)
+        #expect(decoded.announceSourcePrefix)
+        #expect(!decoded.headphonesOnly)
+        #expect(decoded.muteDuringMeeting)
+        #expect(decoded.foregroundPolicy == .alwaysSpeak)
+        #expect(decoded.foregroundBundleIDs == ["com.google.antigravity"])
+        #expect(decoded.bannerEnabled)
+        #expect(decoded.bannerPosition == .topRight)
+        #expect(decoded.bannerDuration == 20.0)
+
+        var updated = decoded
+        updated.queueBehavior = .interrupt
+        updated.headphonesOnly = true
+        updated.foregroundPolicy = .bannerOnly
+        updated.bannerPosition = .topCenter
+        updated.bannerDuration = 1.0
+        updated = VoiceConfig(
+            queueBehavior: updated.queueBehavior,
+            headphonesOnly: updated.headphonesOnly,
+            foregroundPolicy: updated.foregroundPolicy,
+            bannerPosition: updated.bannerPosition,
+            bannerDuration: updated.bannerDuration
+        )
+        #expect(updated.bannerDuration == 2.0)
+
+        let tmpURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("va-p1-cfg-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmpURL) }
+        try updated.save(to: tmpURL)
+        #expect(VoiceConfig.load(from: tmpURL) == updated)
+    }
+
+    @Test("IPCRequest supports legacy and extended payloads")
+    func ipcRequestBackwardsCompatibility() throws {
+        let legacy = Data(#"{"cmd":"speak","text":"hello"}"#.utf8)
+        let decodedLegacy = try JSONDecoder().decode(IPCRequest.self, from: legacy)
+        #expect(decodedLegacy.cmd == "speak")
+        #expect(decodedLegacy.text == "hello")
+        #expect(decodedLegacy.rawText == nil)
+        #expect(decodedLegacy.eventKind == nil)
+        #expect(decodedLegacy.bypassDND == nil)
+
+        let rich = IPCRequest(
+            cmd: "speak",
+            text: "摘要",
+            rawText: "完整内容",
+            title: "回复完成",
+            source: "demo-repo",
+            eventKind: .reply,
+            bypassDND: true
+        )
+        let data = try JSONEncoder().encode(rich)
+        let decodedRich = try JSONDecoder().decode(IPCRequest.self, from: data)
+        #expect(decodedRich == rich)
+    }
+
+    @Test("HookHandler.handleEvent extracts source and event metadata")
+    func hookHandlerEventMetadataAndSourceExtraction() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("va-hook-meta-\(UUID().uuidString).jsonl")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try #"{"type":"PLANNER_RESPONSE","content":"已完成测试"}"#.write(to: tmp, atomically: true, encoding: .utf8)
+
+        let cfg = VoiceConfig()
+        let stopPayload = Data(#"{"hookEventName":"Stop","terminationReason":"NO_TOOL_CALL","transcriptPath":"\#(tmp.path)","workspaceRoots":["/workspace/demo-app"]}"#.utf8)
+        let action = HookHandler.handleEvent(stopPayload, config: cfg)
+        guard case .speak(let payload) = action else {
+            Issue.record("Expected .speak action")
+            return
+        }
+        #expect(payload.title == "回复完成")
+        #expect(payload.source == "demo-app")
+        #expect(payload.eventKind == .reply)
+        #expect(payload.cleanedText == "已完成测试")
+        #expect(payload.rawText == "已完成测试")
+
+        let questionPayload = Data(#"{"hookEventName":"PreToolUse","cwd":"/tmp/other-proj","toolCall":{"name":"ask_question","args":{"questions":[{"question":"是否继续？"}]}}}"#.utf8)
+        if case .speak(let q) = HookHandler.handleEvent(questionPayload, config: cfg) {
+            #expect(q.eventKind == .question)
+            #expect(q.title == "需要你确认")
+            #expect(q.source == "other-proj")
+        } else {
+            Issue.record("Expected question .speak action")
+        }
+
+        let errPayload = Data(#"{"hookEventName":"Stop","terminationReason":"ERROR","conversationId":"1234567890"}"#.utf8)
+        if case .speak(let e) = HookHandler.handleEvent(errPayload, config: cfg) {
+            #expect(e.eventKind == .error)
+            #expect(e.title == "任务出错")
+            #expect(e.source == "会话 123456")
+        } else {
+            Issue.record("Expected error .speak action")
+        }
+    }
+
+    @Test("ScenePolicyEvaluator enforces DND priority matrix")
+    func scenePolicyEvaluatorMatrix() {
+        let baseCfg = VoiceConfig(
+            headphonesOnly: false,
+            muteDuringMeeting: true,
+            foregroundPolicy: .alwaysSpeak,
+            bannerEnabled: true
+        )
+
+        let normal = AudioEnvironmentSnapshot(headphonesConnected: false, microphoneInUse: false, targetAppFrontmost: false)
+        #expect(ScenePolicyEvaluator.evaluate(snapshot: normal, config: baseCfg) == .speakAndBanner)
+
+        // Meeting active -> bannerOnly (or silent when banner disabled)
+        let meeting = AudioEnvironmentSnapshot(headphonesConnected: true, microphoneInUse: true, targetAppFrontmost: false)
+        #expect(ScenePolicyEvaluator.evaluate(snapshot: meeting, config: baseCfg) == .bannerOnly(reason: "会议/麦克风占用中"))
+        #expect(ScenePolicyEvaluator.evaluate(snapshot: meeting, config: baseCfg, bypassDND: true) == .speakAndBanner)
+
+        var noBannerCfg = baseCfg
+        noBannerCfg.bannerEnabled = false
+        #expect(ScenePolicyEvaluator.evaluate(snapshot: meeting, config: noBannerCfg) == .silent(reason: "会议/麦克风占用中"))
+
+        // Headphones only
+        var hpCfg = baseCfg
+        hpCfg.headphonesOnly = true
+        #expect(ScenePolicyEvaluator.evaluate(snapshot: normal, config: hpCfg) == .bannerOnly(reason: "未连接耳机"))
+        let withHP = AudioEnvironmentSnapshot(headphonesConnected: true, microphoneInUse: false, targetAppFrontmost: false)
+        #expect(ScenePolicyEvaluator.evaluate(snapshot: withHP, config: hpCfg) == .speakAndBanner)
+
+        // Foreground policies
+        let front = AudioEnvironmentSnapshot(headphonesConnected: true, microphoneInUse: false, targetAppFrontmost: true)
+        #expect(ScenePolicyEvaluator.evaluate(snapshot: front, config: baseCfg) == .speakAndBanner)
+
+        var fgBannerCfg = baseCfg
+        fgBannerCfg.foregroundPolicy = .bannerOnly
+        #expect(ScenePolicyEvaluator.evaluate(snapshot: front, config: fgBannerCfg) == .bannerOnly(reason: "Antigravity 在前台"))
+
+        var fgSilentCfg = baseCfg
+        fgSilentCfg.foregroundPolicy = .silent
+        #expect(ScenePolicyEvaluator.evaluate(snapshot: front, config: fgSilentCfg) == .silent(reason: "Antigravity 在前台"))
+    }
+
+    @Test("SpeechEngine queues items, deduplicates, caps at 6, prefixes source switches, skips and stops")
+    @MainActor
+    func speechEngineQueueLifecycle() async {
+        let engine = SpeechEngine()
+        var playedTexts: [String] = []
+        var gates: [CheckedContinuation<Void, Never>] = []
+
+        engine.customPlayHandler = { text, _, _ in
+            playedTexts.append(text)
+            await withCheckedContinuation { cont in
+                gates.append(cont)
+            }
+        }
+
+        let cfg = VoiceConfig(queueBehavior: .queue, announceSourcePrefix: true)
+        engine.enqueue(SpeechQueueItem(text: "第一条", title: "回复完成", source: "proj-a", eventKind: .reply), config: cfg)
+        engine.enqueue(SpeechQueueItem(text: "第一条", title: "回复完成", source: "proj-a", eventKind: .reply), config: cfg) // duplicate of current
+        engine.enqueue(SpeechQueueItem(text: "第二条", title: "回复完成", source: "proj-b", eventKind: .reply), config: cfg)
+        engine.enqueue(SpeechQueueItem(text: "第二条", title: "回复完成", source: "proj-b", eventKind: .reply), config: cfg) // duplicate of last queued
+
+        #expect(engine.currentItem?.text == "第一条")
+        #expect(engine.pendingQueue.count == 1)
+
+        // Fill past maxQueueSize (6): [第二条, 消息3..消息9] -> keeps last 6 [消息4..消息9]
+        for i in 3...9 {
+            engine.enqueue(SpeechQueueItem(text: "消息\(i)", title: "回复完成", source: "proj-b", eventKind: .reply), config: cfg)
+        }
+        #expect(engine.pendingQueue.count == SpeechEngine.maxQueueSize)
+        #expect(engine.pendingQueue.first?.text == "消息4")
+        #expect(engine.pendingQueue.last?.text == "消息9")
+
+        // Skip current -> jumps straight to 消息4 with source prefix because backlog/source switched to proj-b
+        engine.skipCurrent(config: cfg)
+        await Task.yield()
+        await Task.yield()
+        #expect(engine.currentItem?.text == "消息4")
+        #expect(playedTexts.last?.hasPrefix("proj-b：消息4") == true)
+
+        // Finish all remaining items cleanly or stop
+        engine.stop()
+        #expect(engine.currentItem == nil)
+        #expect(engine.pendingQueue.isEmpty)
+        #expect(engine.playbackState == .idle)
+
+        for gate in gates {
+            gate.resume()
+        }
+    }
+
+    // MARK: - Phase 2: Spoken Tag, Heuristic Summary, SpeechSummarizer
+
+    @Test("Phase 2 config defaults, clamping, and ai-summary mode round-trip")
+    func configPhase2DefaultsAndRoundTrip() throws {
+        let legacy = Data(#"{"enabled":true,"summary_timeout":99}"#.utf8)
+        let decoded = try JSONDecoder().decode(VoiceConfig.self, from: legacy)
+        #expect(decoded.preferSpokenTag)
+        #expect(decoded.summaryProvider == .auto)
+        #expect(decoded.summaryBaseURL == "")
+        #expect(decoded.summaryModel == "")
+        #expect(decoded.summaryTimeout == 10.0)
+
+        let updated = VoiceConfig(
+            speechMode: .aiSummary,
+            preferSpokenTag: false,
+            summaryProvider: .openaiCompat,
+            summaryBaseURL: "http://127.0.0.1:11434",
+            summaryModel: "qwen3:1.7b",
+            summaryTimeout: 0.5
+        )
+        #expect(updated.summaryTimeout == 1.5)
+        let encoded = try JSONEncoder().encode(updated)
+        let roundTrip = try JSONDecoder().decode(VoiceConfig.self, from: encoded)
+        #expect(roundTrip == updated)
+    }
+
+    @Test("Cleaner extracts <spoken> tag outside code blocks and prefers last match")
+    func cleanerExtractsSpokenTagSafely() {
+        let md = """
+        背景说明如下：
+        ```xml
+        <spoken>代码块里的示例不要提取</spoken>
+        ```
+        <spoken>第一条旧标签</spoken>
+        这里还有详细解释 `/Users/demo/project/App.swift`。
+        <spoken>已修复 **登录刷新**，测试全部通过。</spoken>
+        """
+        #expect(TextCleaner.extractSpokenTag(from: md) == "已修复 登录刷新，测试全部通过。")
+
+        let onlyCode = "```html\n<spoken>忽略我</spoken>\n```"
+        #expect(TextCleaner.extractSpokenTag(from: onlyCode) == nil)
+    }
+
+    @Test("Heuristic summary prioritizes conclusion paragraph over long intro")
+    func cleanerHeuristicSummaryPrioritizesConclusion() {
+        let md = """
+        这里是很长的背景铺垫，描述了昨天下午讨论会议中的历史上下文以及一些次要的排查过程，并没有直接给出答案。
+
+        ```swift
+        func verboseHelper() { print("noise") }
+        ```
+
+        ## 结论
+        已完成数据库索引优化，查询耗时从 800 毫秒降到 40 毫秒，全部单元测试通过。
+        """
+        let summary = TextCleaner.extractHeuristicSummary(md, maxChars: 160, suffix: "。")
+        #expect(summary.contains("已完成数据库索引优化"))
+        #expect(!summary.contains("verboseHelper"))
+        #expect(!summary.contains("历史上下文"))
+    }
+
+    @Test("HookHandler marks hasExplicitSpokenTag when transcript contains <spoken>")
+    func hookHandlerMarksExplicitSpokenTag() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("va-hook-spoken-\(UUID().uuidString).jsonl")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try #"{"type":"PLANNER_RESPONSE","content":"冗长正文。\n<spoken>构建完成，一切正常。</spoken>"}"#
+            .write(to: tmp, atomically: true, encoding: .utf8)
+
+        let cfg = VoiceConfig(speechMode: .aiSummary, preferSpokenTag: true)
+        let stopPayload = Data(#"{"hookEventName":"Stop","terminationReason":"NO_TOOL_CALL","transcriptPath":"\#(tmp.path)"}"#.utf8)
+        guard case .speak(let payload) = HookHandler.handleEvent(stopPayload, config: cfg) else {
+            Issue.record("Expected .speak")
+            return
+        }
+        #expect(payload.hasExplicitSpokenTag)
+        #expect(payload.cleanedText == "构建完成，一切正常。")
+    }
+
+    @Test("SpeechSummarizer URL normalization and localhost detection")
+    func speechSummarizerURLAndLocalhostHelpers() {
+        #expect(SpeechSummarizer.isLocalhostHost("127.0.0.1"))
+        #expect(SpeechSummarizer.isLocalhostHost("localhost"))
+        #expect(SpeechSummarizer.isLocalhostHost("::1"))
+        #expect(SpeechSummarizer.isLocalhostHost("macbook.local"))
+        #expect(!SpeechSummarizer.isLocalhostHost("api.openai.com"))
+
+        #expect(
+            SpeechSummarizer.resolveChatCompletionsURL(from: "http://127.0.0.1:11434")?.absoluteString
+                == "http://127.0.0.1:11434/v1/chat/completions"
+        )
+        #expect(
+            SpeechSummarizer.resolveChatCompletionsURL(from: "http://127.0.0.1:1234/v1/")?.absoluteString
+                == "http://127.0.0.1:1234/v1/chat/completions"
+        )
+        #expect(
+            SpeechSummarizer.resolveChatCompletionsURL(from: "https://example.com/v1/chat/completions")?.absoluteString
+                == "https://example.com/v1/chat/completions"
+        )
+    }
+
+    @Test("SpeechSummarizer handles spoken tag, OpenAI-compat with <think> strip, and HTTP 500 fallback")
+    func speechSummarizerTiersAndFallback() async {
+        // Tier 1: <spoken> bypasses LLM
+        let spokenCfg = VoiceConfig(speechMode: .aiSummary, preferSpokenTag: true, summaryProvider: .openaiCompat)
+        let tier1 = await SpeechSummarizer.summarize(
+            rawText: "长背景内容<spoken>直接朗读这段摘要。</spoken>",
+            fallbackCleanedText: "长背景内容",
+            config: spokenCfg
+        )
+        #expect(tier1.tier == .spokenTag)
+        #expect(tier1.text == "直接朗读这段摘要。")
+
+        // Tier 2b: OpenAI-compatible mock URLProtocol with Bearer header and <think> tag
+        let mockConfig = URLSessionConfiguration.ephemeral
+        mockConfig.protocolClasses = [MockSummaryURLProtocol.self]
+        let mockSession = URLSession(configuration: mockConfig)
+
+        nonisolated(unsafe) var capturedAuth: String?
+        MockSummaryURLProtocol.handler = { req in
+            capturedAuth = req.value(forHTTPHeaderField: "Authorization")
+            let body = #"{"choices":[{"message":{"content":"<think>先分析一下</think>\n已完成缓存重构，所有测试通过。"}}]}"#
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (resp, Data(body.utf8))
+        }
+
+        let llmCfg = VoiceConfig(
+            speechMode: .aiSummary,
+            preferSpokenTag: true,
+            summaryProvider: .openaiCompat,
+            summaryBaseURL: "http://127.0.0.1:11434",
+            summaryModel: "qwen3:1.7b"
+        )
+        let longIntro = String(repeating: "背景说明内容。", count: 12)
+        let longReply = longIntro + "\n\n## 结论\n已完成缓存重构，所有测试通过。"
+        let tier2 = await SpeechSummarizer.summarize(
+            rawText: longReply,
+            fallbackCleanedText: longIntro,
+            config: llmCfg,
+            apiKey: "test-token",
+            session: mockSession
+        )
+        #expect(capturedAuth == "Bearer test-token")
+        #expect(tier2.tier == .openaiCompat)
+        #expect(tier2.text == "已完成缓存重构，所有测试通过。")
+        #expect(!tier2.text.contains("先分析一下"))
+
+        // Tier 2b error -> Tier 3 heuristic fallback
+        MockSummaryURLProtocol.handler = { req in
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!
+            return (resp, Data("server error".utf8))
+        }
+        let tier3 = await SpeechSummarizer.summarize(
+            rawText: longReply,
+            fallbackCleanedText: longIntro,
+            config: llmCfg,
+            apiKey: nil,
+            session: mockSession
+        )
+        #expect(tier3.tier == .heuristic)
+        #expect(tier3.text.contains("已完成缓存重构"))
+        #expect(tier3.fallbackNote != nil)
+        MockSummaryURLProtocol.handler = nil
+    }
+
+    // MARK: - Phase 3: OpenAI-Compatible HTTP TTS
+
+    @Test("Phase 3 config defaults, format normalization, and custom-http round-trip")
+    func configPhase3DefaultsAndRoundTrip() throws {
+        let legacy = Data(#"{"enabled":true,"http_tts_format":"ogg"}"#.utf8)
+        let decoded = try JSONDecoder().decode(VoiceConfig.self, from: legacy)
+        #expect(decoded.httpTTSBaseURL == VoiceConfig.defaultHTTPTTSBaseURL)
+        #expect(decoded.httpTTSModel == VoiceConfig.defaultHTTPTTSModel)
+        #expect(decoded.httpTTSVoice == VoiceConfig.defaultHTTPTTSVoice)
+        #expect(decoded.httpTTSFormat == "mp3")
+
+        let custom = VoiceConfig(
+            engine: .customHTTP,
+            httpTTSBaseURL: "http://127.0.0.1:8880/v1/audio/speech",
+            httpTTSModel: "kokoro",
+            httpTTSVoice: "zf_xiaoyi",
+            httpTTSFormat: "WAV"
+        )
+        #expect(custom.httpTTSFormat == "wav")
+        #expect(custom.activeVoice == "zf_xiaoyi")
+
+        let encoded = try JSONEncoder().encode(custom)
+        let roundTrip = try JSONDecoder().decode(VoiceConfig.self, from: encoded)
+        #expect(roundTrip == custom)
+    }
+
+    @Test("OpenAICompatibleTTS URL resolution and speed multiplier mapping")
+    func openAICompatibleTTSHelpers() {
+        #expect(
+            OpenAICompatibleTTS.resolveSpeechURL(from: "http://127.0.0.1:8000")?.absoluteString
+                == "http://127.0.0.1:8000/v1/audio/speech"
+        )
+        #expect(
+            OpenAICompatibleTTS.resolveSpeechURL(from: "http://127.0.0.1:8880/v1/")?.absoluteString
+                == "http://127.0.0.1:8880/v1/audio/speech"
+        )
+        #expect(
+            OpenAICompatibleTTS.resolveSpeechURL(from: "https://api.openai.com/v1/audio/speech")?.absoluteString
+                == "https://api.openai.com/v1/audio/speech"
+        )
+        #expect(OpenAICompatibleTTS.resolveSpeechURL(from: "ftp://example.com") == nil)
+        #expect(OpenAICompatibleTTS.resolveSpeechURL(from: "") == nil)
+
+        #expect(OpenAICompatibleTTS.speedMultiplier(fromRatePercent: "+0%") == 1.0)
+        #expect(OpenAICompatibleTTS.speedMultiplier(fromRatePercent: "+25%") == 1.25)
+        #expect(OpenAICompatibleTTS.speedMultiplier(fromRatePercent: "-30%") == 0.7)
+        #expect(OpenAICompatibleTTS.speedMultiplier(fromRatePercent: "+500%") == 4.0)
+        #expect(OpenAICompatibleTTS.speedMultiplier(fromRatePercent: "-95%") == 0.25)
+    }
+
+    @Test("OpenAICompatibleTTS synthesizeChunk and testConnection handle success, 401, and empty body")
+    func openAICompatibleTTSMockRoundTrip() async throws {
+        let mockConfig = URLSessionConfiguration.ephemeral
+        mockConfig.protocolClasses = [MockHTTPTTSURLProtocol.self]
+        let mockSession = URLSession(configuration: mockConfig)
+
+        nonisolated(unsafe) var capturedMethod: String?
+        nonisolated(unsafe) var capturedPath: String?
+        nonisolated(unsafe) var capturedAuth: String?
+        nonisolated(unsafe) var capturedBody: [String: Any]?
+
+        let fakeAudio = Data([0x52, 0x49, 0x46, 0x46, 0x01, 0x02, 0x03, 0x04])
+        MockHTTPTTSURLProtocol.handler = { req in
+            capturedMethod = req.httpMethod
+            capturedPath = req.url?.path
+            capturedAuth = req.value(forHTTPHeaderField: "Authorization")
+            if let bodyData = Self.readRequestBody(req) {
+                capturedBody = try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any]
+            }
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (resp, fakeAudio)
+        }
+
+        let audio = try await OpenAICompatibleTTS.synthesizeChunk(
+            text: "你好世界",
+            baseURL: "http://127.0.0.1:8000",
+            model: "kokoro",
+            voice: "zf_xiaoxiao",
+            responseFormat: "wav",
+            rate: "+20%",
+            apiKey: "secret-key",
+            session: mockSession
+        )
+        #expect(audio == fakeAudio)
+        #expect(capturedMethod == "POST")
+        #expect(capturedPath == "/v1/audio/speech")
+        #expect(capturedAuth == "Bearer secret-key")
+        #expect(capturedBody?["model"] as? String == "kokoro")
+        #expect(capturedBody?["input"] as? String == "你好世界")
+        #expect(capturedBody?["voice"] as? String == "zf_xiaoxiao")
+        #expect(capturedBody?["response_format"] as? String == "wav")
+        #expect((capturedBody?["speed"] as? Double) == 1.2)
+
+        let cfg = VoiceConfig(
+            engine: .customHTTP,
+            httpTTSBaseURL: "http://127.0.0.1:8000",
+            httpTTSModel: "kokoro",
+            httpTTSVoice: "zf_xiaoxiao",
+            httpTTSFormat: "wav"
+        )
+        let connResult = await OpenAICompatibleTTS.testConnection(config: cfg, apiKey: "secret-key", session: mockSession)
+        if case .success(let info) = connResult {
+            #expect(info.byteCount == fakeAudio.count)
+            #expect(info.latencyMs >= 1)
+        } else {
+            Issue.record("Expected testConnection success")
+        }
+
+        // 401 error
+        MockHTTPTTSURLProtocol.handler = { req in
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 401, httpVersion: nil, headerFields: nil)!
+            return (resp, Data("Unauthorized".utf8))
+        }
+        do {
+            _ = try await OpenAICompatibleTTS.synthesizeChunk(
+                text: "测试",
+                baseURL: "http://127.0.0.1:8000",
+                model: "kokoro",
+                voice: "zf_xiaoxiao",
+                session: mockSession
+            )
+            Issue.record("Expected 401 error")
+        } catch let err as OpenAICompatibleTTSError {
+            #expect(err == .httpError(401, "Unauthorized"))
+        }
+
+        // Empty body error
+        MockHTTPTTSURLProtocol.handler = { req in
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (resp, Data())
+        }
+        do {
+            _ = try await OpenAICompatibleTTS.synthesizeChunk(
+                text: "测试",
+                baseURL: "http://127.0.0.1:8000",
+                model: "kokoro",
+                voice: "zf_xiaoxiao",
+                session: mockSession
+            )
+            Issue.record("Expected emptyAudio error")
+        } catch let err as OpenAICompatibleTTSError {
+            #expect(err == .emptyAudio)
+        }
+
+        MockHTTPTTSURLProtocol.handler = nil
+    }
+
+    private static func readRequestBody(_ request: URLRequest) -> Data? {
+        if let body = request.httpBody { return body }
+        guard let stream = request.httpBodyStream else { return nil }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while stream.hasBytesAvailable {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            if count > 0 {
+                data.append(buffer, count: count)
+            } else {
+                break
+            }
+        }
+        return data.isEmpty ? nil : data
+    }
+}
+
+private final class MockHTTPTTSURLProtocol: URLProtocol, @unchecked Sendable {
+    nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let handler = Self.handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        do {
+            let (response, data) = try handler(request)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+}
+
+private final class MockSummaryURLProtocol: URLProtocol, @unchecked Sendable {
+    nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let handler = Self.handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        do {
+            let (response, data) = try handler(request)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
 }

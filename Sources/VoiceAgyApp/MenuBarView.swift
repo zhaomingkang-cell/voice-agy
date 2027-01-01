@@ -83,7 +83,28 @@ struct MenuBarPanelView: View {
 
             statusBadge
 
+            if !store.engine.pendingQueue.isEmpty {
+                Text("+\(store.engine.pendingQueue.count)")
+                    .font(.caption2.monospacedDigit().weight(.semibold))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(Color.accentColor.opacity(0.16), in: Capsule())
+                    .foregroundStyle(Color.accentColor)
+                    .help("队列中还有 \(store.engine.pendingQueue.count) 条待播报")
+            }
+
             Spacer()
+
+            if !store.engine.pendingQueue.isEmpty {
+                Button {
+                    store.skipCurrent()
+                } label: {
+                    Image(systemName: "forward.end.fill")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("跳过当前，播放下一条")
+            }
 
             Button {
                 store.engine.togglePause()
@@ -162,7 +183,11 @@ private struct ControlTabView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
 
-            voiceSection
+            if store.config.engine == .customHTTP {
+                httpTTSSection
+            } else {
+                voiceSection
+            }
 
             prosodySection
 
@@ -202,6 +227,112 @@ private struct ControlTabView: View {
                     .disabled(store.engine.lastSpokenText.isEmpty)
                 }
             }
+        }
+    }
+
+    private var httpTTSSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 4) {
+                ForEach(OpenAICompatibleTTS.presets) { preset in
+                    Button(preset.name) {
+                        store.applyHTTPTTSPreset(preset)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .tint(store.config.httpTTSBaseURL == preset.baseURL ? .accentColor : .secondary)
+                }
+                Spacer()
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                TextField("服务地址 (/v1/audio/speech)", text: Binding(
+                    get: { store.config.httpTTSBaseURL },
+                    set: { val in store.updateConfig { $0.httpTTSBaseURL = val } }
+                ))
+                .textFieldStyle(.roundedBorder)
+                .controlSize(.small)
+
+                HStack(spacing: 6) {
+                    TextField("模型", text: Binding(
+                        get: { store.config.httpTTSModel },
+                        set: { val in store.updateConfig { $0.httpTTSModel = val } }
+                    ))
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.small)
+
+                    TextField("音色", text: Binding(
+                        get: { store.config.httpTTSVoice },
+                        set: { val in store.updateConfig { $0.httpTTSVoice = val } }
+                    ))
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.small)
+                }
+
+                HStack(spacing: 6) {
+                    Text("格式")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    Picker("", selection: Binding(
+                        get: { store.config.httpTTSFormat },
+                        set: { val in store.updateConfig { $0.httpTTSFormat = val } }
+                    )) {
+                        ForEach(VoiceConfig.supportedHTTPTTSFormats, id: \.self) { fmt in
+                            Text(fmt.uppercased()).tag(fmt)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .frame(width: 78)
+
+                    Spacer()
+
+                    Button {
+                        Task { await store.testHTTPTTSConnection() }
+                    } label: {
+                        if store.isTestingHTTPTTS {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Label("测试连通", systemImage: "antenna.radiowaves.left.and.right")
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(store.isTestingHTTPTTS)
+                }
+
+                HStack(spacing: 4) {
+                    SecureField(
+                        store.hasHTTPTTSAPIKey ? "已存 Keychain (输入覆盖)" : "API Key (本机留空)",
+                        text: $store.httpTTSAPIKeyInput
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.small)
+
+                    Button("保存") {
+                        store.saveHTTPTTSAPIKey(store.httpTTSAPIKeyInput)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(store.httpTTSAPIKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    if store.hasHTTPTTSAPIKey {
+                        Button("清除") {
+                            store.clearHTTPTTSAPIKey()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+            }
+            .padding(8)
+            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+            .overlay(
+                RoundedRectangle(cornerRadius: 6)
+                    .stroke(Color.secondary.opacity(0.2), lineWidth: 1)
+            )
         }
     }
 
@@ -498,6 +629,12 @@ private struct SettingsTabView: View {
         ("10s", 10.0),
     ]
 
+    private let bannerDurationOptions: [(String, Double)] = [
+        ("4s", 4.0),
+        ("6s", 6.0),
+        ("10s", 10.0),
+    ]
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
@@ -517,6 +654,85 @@ private struct SettingsTabView: View {
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
+
+                    Toggle("优先朗读 <spoken> 标签", isOn: Binding(
+                        get: { store.config.preferSpokenTag },
+                        set: { val in store.updateConfig { $0.preferSpokenTag = val } }
+                    ))
+                    .font(.caption)
+
+                    if store.config.speechMode == .aiSummary {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Apple 端侧模型: \(SpeechSummarizer.appleFMAvailabilityDescription())")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+
+                            HStack {
+                                Text("摘要来源")
+                                    .font(.caption)
+                                Spacer()
+                                Picker("", selection: Binding(
+                                    get: { store.config.summaryProvider },
+                                    set: { val in store.updateConfig { $0.summaryProvider = val } }
+                                )) {
+                                    ForEach(SummaryProvider.allCases, id: \.self) { provider in
+                                        Text(provider.displayName).tag(provider)
+                                    }
+                                }
+                                .pickerStyle(.menu)
+                                .labelsHidden()
+                                .controlSize(.small)
+                                .frame(width: 112)
+                            }
+
+                            if store.config.summaryProvider == .auto || store.config.summaryProvider == .openaiCompat {
+                                TextField("兼容 LLM 地址 (如 http://127.0.0.1:11434)", text: Binding(
+                                    get: { store.config.summaryBaseURL },
+                                    set: { val in store.updateConfig { $0.summaryBaseURL = val } }
+                                ))
+                                .textFieldStyle(.roundedBorder)
+                                .controlSize(.small)
+
+                                TextField("模型名称 (如 qwen3:1.7b)", text: Binding(
+                                    get: { store.config.summaryModel },
+                                    set: { val in store.updateConfig { $0.summaryModel = val } }
+                                ))
+                                .textFieldStyle(.roundedBorder)
+                                .controlSize(.small)
+
+                                HStack(spacing: 4) {
+                                    SecureField(
+                                        store.hasSummaryAPIKey ? "已存 Keychain (输入覆盖)" : "API Key (本机留空)",
+                                        text: $store.summaryAPIKeyInput
+                                    )
+                                    .textFieldStyle(.roundedBorder)
+                                    .controlSize(.small)
+
+                                    Button("保存") {
+                                        store.saveSummaryAPIKey(store.summaryAPIKeyInput)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .disabled(store.summaryAPIKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                                    if store.hasSummaryAPIKey {
+                                        Button("清除") {
+                                            store.clearSummaryAPIKey()
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                    }
+                                }
+                            }
+                        }
+                        .padding(8)
+                        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(Color.secondary.opacity(0.18), lineWidth: 1)
+                        )
+                    }
 
                     if store.config.speechMode != .full {
                         HStack {
@@ -594,6 +810,128 @@ private struct SettingsTabView: View {
                         set: { val in store.updateConfig { $0.interruptOnNewTurn = val } }
                     ))
                     .font(.caption)
+                }
+
+                Divider()
+
+                // 防打扰与播报队列
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("防打扰与播报队列")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+
+                    HStack {
+                        Text("并发策略")
+                            .font(.caption)
+                        Spacer()
+                        Picker("", selection: Binding(
+                            get: { store.config.queueBehavior },
+                            set: { val in store.updateConfig { $0.queueBehavior = val } }
+                        )) {
+                            ForEach(QueueBehavior.allCases, id: \.self) { behavior in
+                                Text(behavior.displayName).tag(behavior)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(width: 155)
+                    }
+
+                    Toggle("多项目切换播报来源名", isOn: Binding(
+                        get: { store.config.announceSourcePrefix },
+                        set: { val in store.updateConfig { $0.announceSourcePrefix = val } }
+                    ))
+                    .font(.caption)
+
+                    Toggle("开会 / 麦克风占用时静音转横幅", isOn: Binding(
+                        get: { store.config.muteDuringMeeting },
+                        set: { val in store.updateConfig { $0.muteDuringMeeting = val } }
+                    ))
+                    .font(.caption)
+
+                    Toggle("仅连接耳机时播报", isOn: Binding(
+                        get: { store.config.headphonesOnly },
+                        set: { val in store.updateConfig { $0.headphonesOnly = val } }
+                    ))
+                    .font(.caption)
+
+                    HStack {
+                        Text("Antigravity 在前台")
+                            .font(.caption)
+                        Spacer()
+                        Picker("", selection: Binding(
+                            get: { store.config.foregroundPolicy },
+                            set: { val in store.updateConfig { $0.foregroundPolicy = val } }
+                        )) {
+                            ForEach(ForegroundPolicy.allCases, id: \.self) { policy in
+                                Text(policy.displayName).tag(policy)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .labelsHidden()
+                        .controlSize(.small)
+                        .frame(width: 112)
+                    }
+                }
+
+                Divider()
+
+                // 桌面视觉横幅
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("桌面视觉横幅")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+
+                    Toggle("启用桌面视觉横幅", isOn: Binding(
+                        get: { store.config.bannerEnabled },
+                        set: { val in store.updateConfig { $0.bannerEnabled = val } }
+                    ))
+                    .font(.caption)
+
+                    if store.config.bannerEnabled {
+                        HStack {
+                            Text("位置")
+                                .font(.caption)
+                            Spacer()
+                            Picker("", selection: Binding(
+                                get: { store.config.bannerPosition },
+                                set: { val in store.updateConfig { $0.bannerPosition = val } }
+                            )) {
+                                ForEach(BannerPosition.allCases, id: \.self) { pos in
+                                    Text(pos.displayName).tag(pos)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                            .frame(width: 155)
+                        }
+
+                        HStack {
+                            Text("停留")
+                                .font(.caption)
+                            Spacer()
+                            Picker("", selection: Binding(
+                                get: { nearestBannerDuration(store.config.bannerDuration) },
+                                set: { val in store.updateConfig { $0.bannerDuration = val } }
+                            )) {
+                                ForEach(bannerDurationOptions, id: \.1) { title, sec in
+                                    Text(title).tag(sec)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                            .frame(width: 135)
+                        }
+
+                        Button {
+                            store.previewBanner()
+                        } label: {
+                            Label("预览横幅", systemImage: "macwindow.badge.plus")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
                 }
 
                 Divider()
@@ -687,5 +1025,9 @@ private struct SettingsTabView: View {
 
     private func nearestTimeout(_ value: Double) -> Double {
         timeoutOptions.map(\.1).min(by: { abs($0 - value) < abs($1 - value) }) ?? 6.0
+    }
+
+    private func nearestBannerDuration(_ value: Double) -> Double {
+        bannerDurationOptions.map(\.1).min(by: { abs($0 - value) < abs($1 - value) }) ?? 6.0
     }
 }

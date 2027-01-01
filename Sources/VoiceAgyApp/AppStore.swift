@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 import SwiftUI
 import VoiceAgyCore
@@ -14,9 +15,17 @@ final class AppStore: ObservableObject {
     @Published var activeTab: PanelTab = .control
     @Published var voiceSearch: String = ""
     @Published var voiceFilter: VoiceFilter = .chinese
+    @Published var summaryAPIKeyInput: String = ""
+    @Published var hasSummaryAPIKey: Bool = KeychainStore.hasValue(for: .summaryLLMAPIKey)
+    @Published var httpTTSAPIKeyInput: String = ""
+    @Published var hasHTTPTTSAPIKey: Bool = KeychainStore.hasValue(for: .httpTTSAPIKey)
+    @Published var isTestingHTTPTTS: Bool = false
 
     let engine = SpeechEngine()
+    let bannerManager = BannerManager()
+    @Published var lastBannerPayload: BannerPayload?
     private var ipcServer: IPCServer?
+    private var cancellables: Set<AnyCancellable> = []
     private let launchAgentURL: URL
     private let appExecutablePath: String
 
@@ -44,6 +53,16 @@ final class AppStore: ObservableObject {
         self.appExecutablePath = Bundle.main.executablePath
             ?? URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path
         self.launchAtLogin = FileManager.default.fileExists(atPath: launchAgentURL.path)
+
+        engine.objectWillChange
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+            .store(in: &cancellables)
+
+        engine.onItemStarted = { [weak self] item in
+            self?.showBannerIfEnabled(for: item, mutedReason: nil)
+        }
 
         startIPCServer()
 
@@ -95,12 +114,93 @@ final class AppStore: ObservableObject {
             guard let text = request.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 return IPCResponse(ok: false, message: "文本为空")
             }
-            engine.speak(text, config: config)
-            return IPCResponse(ok: true, state: engine.playbackState.rawValue, message: "queued")
+            let kind = request.eventKind ?? .custom
+            let title = request.title ?? Self.defaultTitle(for: kind)
+            let item = SpeechQueueItem(
+                text: text,
+                title: title,
+                source: request.source,
+                eventKind: kind
+            )
+            let snapshot = AudioEnvironmentDetector.currentSnapshot(targetBundleIDs: config.foregroundBundleIDs)
+            let decision = ScenePolicyEvaluator.evaluate(
+                snapshot: snapshot,
+                config: config,
+                bypassDND: request.bypassDND ?? false
+            )
+            if case .silent(let reason) = decision {
+                engine.recordHistory(item.text)
+                statusNote = "已静默跳过（\(reason)）"
+                return IPCResponse(ok: true, state: engine.playbackState.rawValue, message: "silent:\(reason)")
+            }
+
+            let shouldSummarizeAsync = config.speechMode == .aiSummary
+                && request.hasExplicitSpokenTag != true
+                && (kind == .reply || kind == .test)
+                && (request.rawText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+
+            if shouldSummarizeAsync, let rawText = request.rawText {
+                let capturedConfig = config
+                let capturedDecision = decision
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.statusNote = "正在提炼口语摘要..."
+                    let result = await SpeechSummarizer.summarize(
+                        rawText: rawText,
+                        fallbackCleanedText: text,
+                        config: capturedConfig
+                    )
+                    let finalText = result.text.isEmpty ? text : result.text
+                    let finalItem = SpeechQueueItem(
+                        id: item.id,
+                        text: finalText,
+                        title: item.title,
+                        source: item.source,
+                        eventKind: item.eventKind,
+                        createdAt: item.createdAt
+                    )
+                    if let note = result.fallbackNote, !note.isEmpty {
+                        self.statusNote = "摘要已降级(\(result.tier.rawValue)): \(note)"
+                    } else {
+                        self.statusNote = "摘要完成 (\(result.tier.rawValue))"
+                    }
+                    self.deliverItem(finalItem, decision: capturedDecision, config: capturedConfig)
+                }
+                return IPCResponse(ok: true, state: engine.playbackState.rawValue, message: "summarizing")
+            }
+
+            let deliveryMessage = deliverItem(item, decision: decision, config: config)
+            return IPCResponse(ok: true, state: engine.playbackState.rawValue, message: deliveryMessage)
 
         case "stop":
             engine.stop()
+            bannerManager.dismiss()
             return IPCResponse(ok: true, state: engine.playbackState.rawValue, message: "stopped")
+
+        case "quit":
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 80_000_000)
+                self?.quitApp()
+            }
+            return IPCResponse(ok: true, state: "stopping", message: "quitting")
+
+        case "skip":
+            config = VoiceConfig.load()
+            engine.skipCurrent(config: config)
+            return IPCResponse(ok: true, state: engine.playbackState.rawValue, message: "skipped")
+
+        case "clear_queue":
+            engine.clearQueue()
+            return IPCResponse(ok: true, state: engine.playbackState.rawValue, message: "queue_cleared")
+
+        case "banner_test":
+            config = VoiceConfig.load()
+            previewBanner()
+            return IPCResponse(ok: true, state: engine.playbackState.rawValue, message: "banner_shown")
+
+        case "banner_dismiss":
+            bannerManager.dismiss()
+            return IPCResponse(ok: true, state: engine.playbackState.rawValue, message: "banner_dismissed")
 
         case "pause":
             engine.togglePause()
@@ -116,10 +216,115 @@ final class AppStore: ObservableObject {
         }
     }
 
+    private static func defaultTitle(for kind: SpeechEventKind) -> String {
+        switch kind {
+        case .reply: return "回复完成"
+        case .question: return "需要你确认"
+        case .error: return "任务出错"
+        case .limit: return "任务达上限"
+        case .test: return "语音试听"
+        case .custom: return "语音播报"
+        }
+    }
+
+    @discardableResult
+    private func deliverItem(
+        _ item: SpeechQueueItem,
+        decision: SceneDecision,
+        config: VoiceConfig
+    ) -> String {
+        switch decision {
+        case .speakAndBanner:
+            engine.enqueue(item, config: config)
+            return "queued"
+        case .bannerOnly(let reason):
+            engine.recordHistory(item.text)
+            showBanner(
+                BannerPayload(
+                    title: item.title,
+                    text: item.text,
+                    source: item.source,
+                    eventKind: item.eventKind,
+                    mutedReason: reason
+                )
+            )
+            statusNote = "已静音（\(reason)）· 已弹横幅"
+            return "banner_only:\(reason)"
+        case .silent(let reason):
+            engine.recordHistory(item.text)
+            statusNote = "已静默跳过（\(reason)）"
+            return "silent:\(reason)"
+        }
+    }
+
     func updateConfig(_ mutate: (inout VoiceConfig) -> Void) {
         mutate(&config)
         config.synthTimeout = VoiceConfig.clampTimeout(config.synthTimeout)
+        config.bannerDuration = VoiceConfig.clampBannerDuration(config.bannerDuration)
+        config.summaryTimeout = VoiceConfig.clampSummaryTimeout(config.summaryTimeout)
+        config.httpTTSFormat = VoiceConfig.normalizeHTTPTTSFormat(config.httpTTSFormat)
         saveConfig()
+    }
+
+    func saveHTTPTTSAPIKey(_ raw: String) {
+        do {
+            try KeychainStore.save(raw, for: .httpTTSAPIKey)
+            hasHTTPTTSAPIKey = KeychainStore.hasValue(for: .httpTTSAPIKey)
+            httpTTSAPIKeyInput = ""
+            statusNote = hasHTTPTTSAPIKey ? "HTTP TTS API Key 已存入 Keychain" : "已清除 HTTP TTS API Key"
+        } catch {
+            statusNote = "保存 Keychain 失败: \(error.localizedDescription)"
+        }
+    }
+
+    func clearHTTPTTSAPIKey() {
+        KeychainStore.delete(.httpTTSAPIKey)
+        hasHTTPTTSAPIKey = false
+        httpTTSAPIKeyInput = ""
+        statusNote = "已清除 HTTP TTS API Key"
+    }
+
+    func applyHTTPTTSPreset(_ preset: HTTPTTSPreset) {
+        updateConfig { cfg in
+            cfg.httpTTSBaseURL = preset.baseURL
+            cfg.httpTTSModel = preset.model
+            cfg.httpTTSVoice = preset.voice
+            cfg.httpTTSFormat = preset.format
+        }
+        statusNote = "已填充预设: \(preset.name)"
+    }
+
+    func testHTTPTTSConnection() async {
+        guard !isTestingHTTPTTS else { return }
+        isTestingHTTPTTS = true
+        defer { isTestingHTTPTTS = false }
+        saveConfig()
+        let result = await OpenAICompatibleTTS.testConnection(config: config)
+        switch result {
+        case .success(let info):
+            let kb = String(format: "%.1f KB", Double(info.byteCount) / 1024.0)
+            statusNote = "HTTP TTS 连通正常（\(info.latencyMs)ms · \(kb)）"
+        case .failure(let error):
+            statusNote = "HTTP TTS 测试失败: \(error.localizedDescription)"
+        }
+    }
+
+    func saveSummaryAPIKey(_ raw: String) {
+        do {
+            try KeychainStore.save(raw, for: .summaryLLMAPIKey)
+            hasSummaryAPIKey = KeychainStore.hasValue(for: .summaryLLMAPIKey)
+            summaryAPIKeyInput = ""
+            statusNote = hasSummaryAPIKey ? "摘要 API Key 已存入 Keychain" : "已清除摘要 API Key"
+        } catch {
+            statusNote = "保存 Keychain 失败: \(error.localizedDescription)"
+        }
+    }
+
+    func clearSummaryAPIKey() {
+        KeychainStore.delete(.summaryLLMAPIKey)
+        hasSummaryAPIKey = false
+        summaryAPIKeyInput = ""
+        statusNote = "已清除摘要 API Key"
     }
 
     func saveConfig() {
@@ -155,8 +360,21 @@ final class AppStore: ObservableObject {
     func testPlayback() {
         saveConfig()
         let sample = "你好，这是 Voice AGY 语音播报试听，当前语速 \(config.rate)，支持中英文自然混读。"
-        engine.speak(sample, config: config)
-        statusNote = config.engine == .edgeTTS ? "正在合成 Edge-TTS 试听..." : "正在播报系统语音试听..."
+        let item = SpeechQueueItem(
+            text: sample,
+            title: "语音试听",
+            source: "voice-agy",
+            eventKind: .test
+        )
+        engine.enqueue(item, config: config)
+        switch config.engine {
+        case .edgeTTS:
+            statusNote = "正在合成 Edge-TTS 试听..."
+        case .macOSSay:
+            statusNote = "正在播报系统语音试听..."
+        case .customHTTP:
+            statusNote = "正在请求 HTTP TTS 试听..."
+        }
     }
 
     func replayHistory(index: Int = 0) {
@@ -166,6 +384,85 @@ final class AppStore: ObservableObject {
         }
         engine.replay(index: index, config: config)
         statusNote = "正在重播上一条"
+    }
+
+    func skipCurrent() {
+        engine.skipCurrent(config: config)
+        statusNote = engine.pendingQueue.isEmpty ? "已跳过当前播报" : "已切换至下一条"
+    }
+
+    func previewBanner() {
+        let payload = BannerPayload(
+            title: "回复完成",
+            text: "桌面视觉横幅预览：悬停可暂停自动消失，点击右侧按钮可一键切回 Antigravity。",
+            source: "voice-agy",
+            eventKind: .reply,
+            mutedReason: nil
+        )
+        showBanner(payload)
+        statusNote = "已弹出横幅预览"
+    }
+
+    func showBannerIfEnabled(for item: SpeechQueueItem, mutedReason: String?) {
+        guard config.bannerEnabled else { return }
+        showBanner(
+            BannerPayload(
+                title: item.title,
+                text: item.text,
+                source: item.source,
+                eventKind: item.eventKind,
+                mutedReason: mutedReason
+            )
+        )
+    }
+
+    private func showBanner(_ payload: BannerPayload) {
+        lastBannerPayload = payload
+        let view = AnyView(
+            BannerCardView(
+                payload: payload,
+                engine: engine,
+                onTogglePause: { [weak self] in self?.engine.togglePause() },
+                onStop: { [weak self] in
+                    self?.engine.stop()
+                    self?.bannerManager.dismiss()
+                },
+                onSkip: { [weak self] in self?.skipCurrent() },
+                onReplay: { [weak self] in self?.replayFromBanner(payload) },
+                onFocusApp: { [weak self] in self?.focusAntigravity() },
+                onDismiss: { [weak self] in self?.bannerManager.dismiss() },
+                onHoverChange: { [weak self] hovering in self?.bannerManager.setHovering(hovering) }
+            )
+        )
+        bannerManager.show(
+            payload,
+            position: config.bannerPosition,
+            duration: config.bannerDuration,
+            contentView: view
+        )
+    }
+
+    func replayFromBanner(_ payload: BannerPayload) {
+        let item = SpeechQueueItem(
+            text: payload.text,
+            title: payload.title,
+            source: payload.source,
+            eventKind: payload.eventKind
+        )
+        var immediateConfig = config
+        immediateConfig.queueBehavior = .interrupt
+        engine.enqueue(item, config: immediateConfig, recordHistory: false)
+    }
+
+    func focusAntigravity() {
+        for bundleID in config.foregroundBundleIDs {
+            if let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first {
+                app.activate(options: [.activateAllWindows])
+                bannerManager.dismiss()
+                return
+            }
+        }
+        statusNote = "未找到运行中的 Antigravity 窗口"
     }
 
     func refreshEdgeVoices(force: Bool) async {
@@ -251,6 +548,7 @@ final class AppStore: ObservableObject {
 
     func quitApp() {
         engine.stop()
+        bannerManager.dismiss()
         ipcServer?.stop()
         NSApplication.shared.terminate(nil)
     }

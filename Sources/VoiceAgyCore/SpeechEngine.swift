@@ -41,12 +41,44 @@ public struct SystemVoiceInfo: Identifiable, Hashable, Sendable {
     }
 }
 
+public struct SpeechQueueItem: Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let text: String
+    public let title: String
+    public let source: String?
+    public let eventKind: SpeechEventKind
+    public let createdAt: Date
+
+    public init(
+        id: UUID = UUID(),
+        text: String,
+        title: String = "语音播报",
+        source: String? = nil,
+        eventKind: SpeechEventKind = .custom,
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.text = text
+        self.title = title
+        self.source = source
+        self.eventKind = eventKind
+        self.createdAt = createdAt
+    }
+}
+
 @MainActor
 public final class SpeechEngine: NSObject, ObservableObject {
+    public static let maxQueueSize = 6
+
     @Published public private(set) var playbackState: PlaybackState = .idle
     @Published public private(set) var lastSpokenText: String = ""
     @Published public private(set) var recentHistory: [String] = []
     @Published public private(set) var lastError: String = ""
+    @Published public private(set) var currentItem: SpeechQueueItem?
+    @Published public private(set) var pendingQueue: [SpeechQueueItem] = []
+
+    public var onItemStarted: ((SpeechQueueItem) -> Void)?
+    internal var customPlayHandler: ((String, VoiceConfig, UInt64) async -> Void)?
 
     private let synthesizer = AVSpeechSynthesizer()
     private var audioPlayer: AVAudioPlayer?
@@ -56,6 +88,7 @@ public final class SpeechEngine: NSObject, ObservableObject {
     private var generationID: UInt64 = 0
     private var isPausedByUser = false
     private var activeEngineKind: VoiceEngine?
+    private var lastCompletedSource: String?
 
     public override init() {
         super.init()
@@ -114,45 +147,64 @@ public final class SpeechEngine: NSObject, ObservableObject {
         return AVSpeechSynthesisVoice(language: "zh-CN")
     }
 
-    public func speak(_ text: String, config: VoiceConfig, recordHistory: Bool = true) {
+    public func recordHistory(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        lastSpokenText = trimmed
+        recentHistory.removeAll { $0 == trimmed }
+        recentHistory.insert(trimmed, at: 0)
+        if recentHistory.count > 5 {
+            recentHistory = Array(recentHistory.prefix(5))
+        }
+    }
+
+    public func enqueue(_ item: SpeechQueueItem, config: VoiceConfig, recordHistory shouldRecord: Bool = true) {
+        let trimmed = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        let normalizedItem = SpeechQueueItem(
+            id: item.id,
+            text: trimmed,
+            title: item.title,
+            source: item.source,
+            eventKind: item.eventKind,
+            createdAt: item.createdAt
+        )
+
+        if shouldRecord {
+            recordHistory(trimmed)
+        }
+
+        if config.queueBehavior == .interrupt {
+            stop()
+            startPlaying(normalizedItem, config: config)
+            return
+        }
+
+        if playbackState == .idle && currentItem == nil && pendingQueue.isEmpty {
+            startPlaying(normalizedItem, config: config)
+            return
+        }
+
+        if currentItem?.text == trimmed || pendingQueue.last?.text == trimmed {
+            return
+        }
+        if pendingQueue.count >= Self.maxQueueSize {
+            pendingQueue.removeFirst()
+        }
+        pendingQueue.append(normalizedItem)
+    }
+
+    public func speak(_ text: String, config: VoiceConfig, recordHistory shouldRecord: Bool = true) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
+        if shouldRecord {
+            recordHistory(trimmed)
+        }
         stop()
-        generationID &+= 1
-        let myGen = generationID
-        isPausedByUser = false
-        lastError = ""
-        lastSpokenText = trimmed
-
-        if recordHistory {
-            recentHistory.removeAll { $0 == trimmed }
-            recentHistory.insert(trimmed, at: 0)
-            if recentHistory.count > 5 {
-                recentHistory = Array(recentHistory.prefix(5))
-            }
-        }
-
-        if config.engine == .macOSSay {
-            playbackTask = Task { [weak self] in
-                guard let self else { return }
-                await self.playWithSystemVoice(trimmed, config: config, gen: myGen)
-                if self.generationID == myGen {
-                    self.playbackState = .idle
-                    self.activeEngineKind = nil
-                }
-            }
-        } else {
-            playbackState = .synthesizing
-            playbackTask = Task { [weak self] in
-                guard let self else { return }
-                await self.playWithEdgeTTS(trimmed, config: config, gen: myGen)
-                if self.generationID == myGen {
-                    self.playbackState = .idle
-                    self.activeEngineKind = nil
-                }
-            }
-        }
+        let item = SpeechQueueItem(text: trimmed, title: "语音播报", source: nil, eventKind: .custom)
+        startPlaying(item, config: config)
     }
 
     public func speakAndWait(_ text: String, config: VoiceConfig) async {
@@ -171,10 +223,26 @@ public final class SpeechEngine: NSObject, ObservableObject {
         speak(target, config: config, recordHistory: false)
     }
 
+    public func skipCurrent(config: VoiceConfig) {
+        cancelActivePlaybackOnly()
+        if !pendingQueue.isEmpty {
+            let next = pendingQueue.removeFirst()
+            startPlaying(next, config: config)
+        } else {
+            currentItem = nil
+            activeEngineKind = nil
+            playbackState = .idle
+        }
+    }
+
+    public func clearQueue() {
+        pendingQueue.removeAll()
+    }
+
     public func pause() {
         guard playbackState == .playing else { return }
         isPausedByUser = true
-        if activeEngineKind == .edgeTTS {
+        if activeEngineKind == .edgeTTS || activeEngineKind == .customHTTP {
             audioPlayer?.pause()
             playbackState = .paused
         } else if activeEngineKind == .macOSSay {
@@ -186,7 +254,7 @@ public final class SpeechEngine: NSObject, ObservableObject {
     public func resume() {
         guard playbackState == .paused else { return }
         isPausedByUser = false
-        if activeEngineKind == .edgeTTS {
+        if activeEngineKind == .edgeTTS || activeEngineKind == .customHTTP {
             audioPlayer?.play()
             playbackState = .playing
         } else if activeEngineKind == .macOSSay {
@@ -204,6 +272,14 @@ public final class SpeechEngine: NSObject, ObservableObject {
     }
 
     public func stop() {
+        pendingQueue.removeAll()
+        cancelActivePlaybackOnly()
+        currentItem = nil
+        activeEngineKind = nil
+        playbackState = .idle
+    }
+
+    private func cancelActivePlaybackOnly() {
         generationID &+= 1
         isPausedByUser = false
         playbackTask?.cancel()
@@ -230,21 +306,139 @@ public final class SpeechEngine: NSObject, ObservableObject {
         playbackState = .idle
     }
 
+    private func startPlaying(_ item: SpeechQueueItem, config: VoiceConfig) {
+        generationID &+= 1
+        let myGen = generationID
+        isPausedByUser = false
+        lastError = ""
+        currentItem = item
+
+        let spokenText = formattedSpokenText(for: item, config: config)
+        onItemStarted?(item)
+
+        if let customPlayHandler {
+            playbackState = .playing
+            playbackTask = Task { [weak self] in
+                guard let self else { return }
+                await customPlayHandler(spokenText, config, myGen)
+                self.handleItemFinished(item: item, config: config, gen: myGen)
+            }
+            return
+        }
+
+        switch config.engine {
+        case .macOSSay:
+            playbackState = .playing
+            playbackTask = Task { [weak self] in
+                guard let self else { return }
+                await self.playWithSystemVoice(spokenText, config: config, gen: myGen)
+                self.handleItemFinished(item: item, config: config, gen: myGen)
+            }
+        case .edgeTTS:
+            playbackState = .synthesizing
+            playbackTask = Task { [weak self] in
+                guard let self else { return }
+                await self.playWithEdgeTTS(spokenText, config: config, gen: myGen)
+                self.handleItemFinished(item: item, config: config, gen: myGen)
+            }
+        case .customHTTP:
+            playbackState = .synthesizing
+            playbackTask = Task { [weak self] in
+                guard let self else { return }
+                await self.playWithCustomHTTPTTS(spokenText, config: config, gen: myGen)
+                self.handleItemFinished(item: item, config: config, gen: myGen)
+            }
+        }
+    }
+
+    private func handleItemFinished(item: SpeechQueueItem, config: VoiceConfig, gen: UInt64) {
+        guard generationID == gen, !Task.isCancelled else { return }
+        if let source = item.source, !source.isEmpty {
+            lastCompletedSource = source
+        }
+        if !pendingQueue.isEmpty {
+            let next = pendingQueue.removeFirst()
+            startPlaying(next, config: config)
+        } else {
+            currentItem = nil
+            activeEngineKind = nil
+            playbackState = .idle
+        }
+    }
+
+    private func formattedSpokenText(for item: SpeechQueueItem, config: VoiceConfig) -> String {
+        guard config.announceSourcePrefix,
+              item.eventKind != .test,
+              let src = item.source?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !src.isEmpty else {
+            return item.text
+        }
+        let sourceChanged = lastCompletedSource != nil && lastCompletedSource != src
+        let hasBacklog = !pendingQueue.isEmpty
+        guard (sourceChanged || hasBacklog), !item.text.hasPrefix(src) else {
+            return item.text
+        }
+        return "\(src)：\(item.text)"
+    }
+
     private func playWithEdgeTTS(_ text: String, config: VoiceConfig, gen: UInt64) async {
+        await playAudioChunks(
+            text,
+            engineKind: .edgeTTS,
+            errorLabel: "Edge-TTS",
+            config: config,
+            gen: gen,
+            applyPlayerVolume: false
+        ) { chunk in
+            try await EdgeTTS.synthesizeChunk(
+                text: chunk,
+                voice: config.voice,
+                rate: config.rate,
+                volume: config.volume,
+                pitch: config.pitch,
+                proxyMode: config.proxyMode,
+                timeout: config.synthTimeout
+            )
+        }
+    }
+
+    private func playWithCustomHTTPTTS(_ text: String, config: VoiceConfig, gen: UInt64) async {
+        await playAudioChunks(
+            text,
+            engineKind: .customHTTP,
+            errorLabel: "HTTP TTS",
+            config: config,
+            gen: gen,
+            applyPlayerVolume: true
+        ) { chunk in
+            try await OpenAICompatibleTTS.synthesizeChunk(
+                text: chunk,
+                baseURL: config.httpTTSBaseURL,
+                model: config.httpTTSModel,
+                voice: config.httpTTSVoice,
+                responseFormat: config.httpTTSFormat,
+                rate: config.rate,
+                proxyMode: config.proxyMode,
+                timeout: config.synthTimeout
+            )
+        }
+    }
+
+    private func playAudioChunks(
+        _ text: String,
+        engineKind: VoiceEngine,
+        errorLabel: String,
+        config: VoiceConfig,
+        gen: UInt64,
+        applyPlayerVolume: Bool,
+        synthesize: @escaping @Sendable (String) async throws -> Data
+    ) async {
         let chunks = TextCleaner.splitForPipelining(text)
         guard !chunks.isEmpty else { return }
 
         let tasks = chunks.map { chunk in
             Task<Data, Error> {
-                try await EdgeTTS.synthesizeChunk(
-                    text: chunk,
-                    voice: config.voice,
-                    rate: config.rate,
-                    volume: config.volume,
-                    pitch: config.pitch,
-                    proxyMode: config.proxyMode,
-                    timeout: config.synthTimeout
-                )
+                try await synthesize(chunk)
             }
         }
         defer {
@@ -253,22 +447,26 @@ public final class SpeechEngine: NSObject, ObservableObject {
             }
         }
 
+        let playerVolume: Float = applyPlayerVolume
+            ? min(1.0, max(0.05, Float(1.0 + ProsodyParser.parsePercent(config.volume, fallback: 0.0) / 100.0)))
+            : 1.0
+
         for (index, task) in tasks.enumerated() {
             if Task.isCancelled || generationID != gen { return }
             do {
-                let mp3Data = try await task.value
+                let audioData = try await task.value
                 if Task.isCancelled || generationID != gen { return }
-                guard !mp3Data.isEmpty else { continue }
-                activeEngineKind = .edgeTTS
+                guard !audioData.isEmpty else { continue }
+                activeEngineKind = engineKind
                 playbackState = isPausedByUser ? .paused : .playing
-                try await playMP3Data(mp3Data, gen: gen)
+                try await playAudioData(audioData, volume: playerVolume, gen: gen)
             } catch is CancellationError {
                 return
             } catch {
                 if Task.isCancelled || generationID != gen { return }
                 let msg = error.localizedDescription
                 lastError = msg
-                VoicePaths.logError("Edge-TTS 失败: \(msg)")
+                VoicePaths.logError("\(errorLabel) 失败: \(msg)")
                 if config.fallbackToSay {
                     let remainingText = chunks[index...].joined(separator: " ")
                     await playWithSystemVoice(remainingText, config: config, gen: gen)
@@ -278,9 +476,10 @@ public final class SpeechEngine: NSObject, ObservableObject {
         }
     }
 
-    private func playMP3Data(_ data: Data, gen: UInt64) async throws {
+    private func playAudioData(_ data: Data, volume: Float = 1.0, gen: UInt64) async throws {
         let player = try AVAudioPlayer(data: data)
         player.delegate = self
+        player.volume = volume
         player.prepareToPlay()
         self.audioPlayer = player
 

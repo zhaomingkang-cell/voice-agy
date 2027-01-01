@@ -1,13 +1,43 @@
 import Darwin
 import Foundation
 
+public enum SpeechEventKind: String, Codable, Equatable, Sendable {
+    case reply
+    case question
+    case error
+    case limit
+    case test
+    case custom
+}
+
 public struct IPCRequest: Codable, Equatable, Sendable {
     public let cmd: String
     public let text: String?
+    public let rawText: String?
+    public let title: String?
+    public let source: String?
+    public let eventKind: SpeechEventKind?
+    public let bypassDND: Bool?
+    public let hasExplicitSpokenTag: Bool?
 
-    public init(cmd: String, text: String? = nil) {
+    public init(
+        cmd: String,
+        text: String? = nil,
+        rawText: String? = nil,
+        title: String? = nil,
+        source: String? = nil,
+        eventKind: SpeechEventKind? = nil,
+        bypassDND: Bool? = nil,
+        hasExplicitSpokenTag: Bool? = nil
+    ) {
         self.cmd = cmd
         self.text = text
+        self.rawText = rawText
+        self.title = title
+        self.source = source
+        self.eventKind = eventKind
+        self.bypassDND = bypassDND
+        self.hasExplicitSpokenTag = hasExplicitSpokenTag
     }
 }
 

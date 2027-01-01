@@ -24,20 +24,147 @@ public enum TextCleaner {
     private static let arrowRegex = try! NSRegularExpression(pattern: #"\s*(?:->|=>|→)\s*"#)
     private static let multiSpaceRegex = try! NSRegularExpression(pattern: #"[ \t]{2,}"#)
     private static let sentenceSplitRegex = try! NSRegularExpression(pattern: #"(?<=[。！？!?；;])\s*"#)
+    private static let spokenTagRegex = try! NSRegularExpression(
+        pattern: #"(?is)<spoken\b[^>]*>([\s\S]*?)</spoken>"#
+    )
+    private static let paragraphSplitRegex = try! NSRegularExpression(pattern: #"\n{2,}"#)
 
     private static let sentenceEndChars: Set<Character> = ["。", "！", "？", ".", "!", "?", "；", ";"]
     private static let softEndChars: Set<Character> = ["。", "！", "？", ".", "!", "?", "；", ";", "，", ",", "：", ":"]
     private static let codeOnlyFallback = "已生成代码或内容，请看屏幕。"
+    private static let conclusionKeywords = [
+        "结论", "总结", "核心", "已完成", "已修复", "修复了", "结果",
+        "下一步", "建议", "要点", "tl;dr", "summary", "conclusion",
+        "fixed", "done", "result",
+    ]
+
+    public static func extractSpokenTag(from text: String) -> String? {
+        guard !text.isEmpty else { return nil }
+        let withoutCode = replace(fencedCodeRegex, in: text.replacingOccurrences(of: "\r\n", with: "\n"), with: "\n")
+        let nsText = withoutCode as NSString
+        let matches = spokenTagRegex.matches(
+            in: withoutCode,
+            range: NSRange(location: 0, length: nsText.length)
+        )
+        guard let lastMatch = matches.last, lastMatch.numberOfRanges >= 2 else {
+            return nil
+        }
+        let inner = nsText.substring(with: lastMatch.range(at: 1))
+        let cleaned = cleanMarkdownForSpeech(
+            inner,
+            mode: .full,
+            maxChars: 0,
+            skipCodeOnly: true,
+            truncationSuffix: "",
+            preferSpokenTag: false
+        )
+        return cleaned.isEmpty ? nil : cleaned
+    }
+
+    public static func extractHeuristicSummary(
+        _ text: String,
+        maxChars: Int = VoiceConfig.defaultMaxChars,
+        suffix: String = VoiceConfig.defaultTruncationSuffix
+    ) -> String {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return ""
+        }
+        let hadCodeOrTable = matches(fencedCodeRegex, in: text) || matches(tableBlockRegex, in: text)
+
+        var normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
+        normalized = replace(fencedCodeRegex, in: normalized, with: "\n\n")
+        normalized = replace(tableBlockRegex, in: normalized, with: "\n\n")
+        normalized = replace(imageRegex, in: normalized, with: "")
+        normalized = replace(linkRegex, in: normalized, with: "$1")
+        normalized = replace(urlRegex, in: normalized, with: "")
+        normalized = replace(htmlTagRegex, in: normalized, with: "")
+        normalized = simplifyInlineCode(in: normalized)
+        normalized = simplifyAbsolutePaths(in: normalized)
+        normalized = replace(hrRegex, in: normalized, with: "\n\n")
+
+        let rawParagraphs = splitParagraphs(normalized)
+        var cleanedParagraphs: [String] = []
+        for rawPara in rawParagraphs {
+            var para = rawPara
+            para = replace(headingRegex, in: para, with: "")
+            para = replace(blockquoteRegex, in: para, with: "")
+            para = replace(listMarkerRegex, in: para, with: "")
+            para = replace(emphasisRegex, in: para, with: "")
+            para = replace(arrowRegex, in: para, with: "，")
+            let lines = para
+                .components(separatedBy: .newlines)
+                .map { replace(multiSpaceRegex, in: $0, with: " ").trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            if lines.isEmpty { continue }
+            var joinedLines: [String] = []
+            for line in lines {
+                if let last = joinedLines.last, let lastChar = last.last, !softEndChars.contains(lastChar) {
+                    joinedLines[joinedLines.count - 1] = last + "。"
+                }
+                joinedLines.append(line)
+            }
+            let block = replace(multiSpaceRegex, in: joinedLines.joined(separator: " "), with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !block.isEmpty {
+                cleanedParagraphs.append(block)
+            }
+        }
+
+        if cleanedParagraphs.isEmpty {
+            return hadCodeOrTable ? codeOnlyFallback : ""
+        }
+
+        let highSignal = cleanedParagraphs.filter { paragraph in
+            let lower = paragraph.lowercased()
+            return conclusionKeywords.contains(where: { lower.contains($0) })
+        }
+
+        var ordered: [String] = []
+        if !highSignal.isEmpty {
+            ordered.append(contentsOf: highSignal)
+            if let first = cleanedParagraphs.first, !highSignal.contains(first), ordered.joined(separator: " ").count < 40 {
+                ordered.append(first)
+            }
+        } else {
+            ordered = cleanedParagraphs
+        }
+
+        let combined = ordered
+            .map { block -> String in
+                if let last = block.last, !softEndChars.contains(last) {
+                    return block + "。"
+                }
+                return block
+            }
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let effectiveLimit = maxChars > 0 ? min(maxChars, 180) : 180
+        return truncateCleanly(combined, maxChars: effectiveLimit, suffix: suffix)
+    }
 
     public static func cleanMarkdownForSpeech(
         _ text: String,
         mode: SpeechMode = .summary,
         maxChars: Int = VoiceConfig.defaultMaxChars,
         skipCodeOnly: Bool = false,
-        truncationSuffix: String = VoiceConfig.defaultTruncationSuffix
+        truncationSuffix: String = VoiceConfig.defaultTruncationSuffix,
+        preferSpokenTag: Bool = true
     ) -> String {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return ""
+        }
+
+        if preferSpokenTag, let spoken = extractSpokenTag(from: text) {
+            return spoken
+        }
+
+        if mode == .aiSummary {
+            let summary = extractHeuristicSummary(text, maxChars: maxChars, suffix: truncationSuffix)
+            if skipCodeOnly && summary == codeOnlyFallback {
+                return ""
+            }
+            return summary
         }
 
         let hadCodeOrTable = matches(fencedCodeRegex, in: text) || matches(tableBlockRegex, in: text)
@@ -87,7 +214,7 @@ public enum TextCleaner {
         case .lead:
             let limit = maxChars > 0 ? min(maxChars, 160) : 160
             return extractLead(joined, maxChars: limit, suffix: truncationSuffix)
-        case .summary:
+        case .summary, .aiSummary:
             return truncateCleanly(joined, maxChars: maxChars, suffix: truncationSuffix)
         }
     }
@@ -98,8 +225,34 @@ public enum TextCleaner {
             mode: config.speechMode,
             maxChars: config.maxChars,
             skipCodeOnly: config.skipCodeOnly,
-            truncationSuffix: config.truncationSuffix
+            truncationSuffix: config.truncationSuffix,
+            preferSpokenTag: config.preferSpokenTag
         )
+    }
+
+    private static func splitParagraphs(_ text: String) -> [String] {
+        let nsText = text as NSString
+        let matches = paragraphSplitRegex.matches(
+            in: text,
+            range: NSRange(location: 0, length: nsText.length)
+        )
+        var result: [String] = []
+        var cursor = 0
+        for match in matches {
+            let range = NSRange(location: cursor, length: match.range.location - cursor)
+            let part = nsText.substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !part.isEmpty {
+                result.append(part)
+            }
+            cursor = match.range.location + match.range.length
+        }
+        if cursor < nsText.length {
+            let tail = nsText.substring(from: cursor).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !tail.isEmpty {
+                result.append(tail)
+            }
+        }
+        return result
     }
 
     public static func splitForPipelining(_ text: String) -> [String] {
