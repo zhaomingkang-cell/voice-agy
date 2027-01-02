@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public struct EdgeVoiceInfo: Codable, Identifiable, Hashable, Sendable {
@@ -85,8 +86,198 @@ private struct RawEdgeVoice: Codable {
     let VoiceTag: VoiceTag?
 }
 
+/// Persistent warm WebSocket pool with RFC 8305 Happy Eyeballs proxy/direct racing.
+private actor EdgeWebSocketPool {
+    struct PooledSocket {
+        let task: URLSessionWebSocketTask
+        let mode: ProxyMode
+        let lastUsedAt: ContinuousClock.Instant
+    }
+
+    static let shared = EdgeWebSocketPool()
+
+    private static let maxIdleAge: Duration = .seconds(45)
+    private static let happyEyeballsDelay: Duration = .milliseconds(250)
+    private static let preferDirectDuration: Duration = .seconds(60)
+
+    private var idleSocket: PooledSocket?
+    private var preferDirectUntil: ContinuousClock.Instant?
+    private var warmUpTask: Task<Void, Never>?
+
+    func warmUp(proxyMode: ProxyMode, timeout: TimeInterval = 6.0) {
+        if let idle = idleSocket,
+           idle.mode == proxyMode || proxyMode == .system,
+           idle.lastUsedAt.duration(to: .now) < Self.maxIdleAge,
+           idle.task.state == .running {
+            return
+        }
+        guard warmUpTask == nil else { return }
+        warmUpTask = Task {
+            defer { self.clearWarmUpTask() }
+            do {
+                let (task, activeMode) = try await self.connectWithHappyEyeballs(proxyMode: proxyMode, timeout: timeout)
+                self.release(task, mode: activeMode)
+            } catch {
+                // Best-effort pre-warm; synthesis path will connect on demand.
+            }
+        }
+    }
+
+    private func clearWarmUpTask() {
+        warmUpTask = nil
+    }
+
+    func invalidateAll() {
+        warmUpTask?.cancel()
+        warmUpTask = nil
+        if let idle = idleSocket {
+            idleSocket = nil
+            idle.task.cancel(with: .normalClosure, reason: nil)
+        }
+    }
+
+    func acquire(
+        proxyMode: ProxyMode,
+        timeout: TimeInterval,
+        forceFresh: Bool = false
+    ) async throws -> (task: URLSessionWebSocketTask, mode: ProxyMode, wasReused: Bool) {
+        if !forceFresh, let idle = idleSocket {
+            idleSocket = nil
+            let isCompatible = (proxyMode == .system) || (idle.mode == proxyMode)
+            let isFresh = idle.lastUsedAt.duration(to: .now) < Self.maxIdleAge
+            if isCompatible && isFresh && idle.task.state == .running {
+                return (idle.task, idle.mode, true)
+            }
+            idle.task.cancel(with: .normalClosure, reason: nil)
+        }
+        let (task, activeMode) = try await connectWithHappyEyeballs(proxyMode: proxyMode, timeout: timeout)
+        return (task, activeMode, false)
+    }
+
+    func release(_ task: URLSessionWebSocketTask, mode: ProxyMode) {
+        guard task.state == .running else {
+            task.cancel(with: .normalClosure, reason: nil)
+            return
+        }
+        if let previous = idleSocket {
+            previous.task.cancel(with: .normalClosure, reason: nil)
+        }
+        idleSocket = PooledSocket(task: task, mode: mode, lastUsedAt: .now)
+    }
+
+    private func shouldPreferDirect() -> Bool {
+        if let until = preferDirectUntil {
+            if ContinuousClock.now < until {
+                return true
+            }
+            preferDirectUntil = nil
+        }
+        return false
+    }
+
+    private func recordWinningMode(_ mode: ProxyMode, requested: ProxyMode) {
+        if requested == .system && mode == .direct {
+            preferDirectUntil = ContinuousClock.now.advanced(by: Self.preferDirectDuration)
+        } else if requested == .system && mode == .system {
+            preferDirectUntil = nil
+        }
+    }
+
+    private func connectWithHappyEyeballs(
+        proxyMode: ProxyMode,
+        timeout: TimeInterval
+    ) async throws -> (URLSessionWebSocketTask, ProxyMode) {
+        if proxyMode == .direct {
+            let task = try await EdgeTTS.openConfiguredWebSocket(proxyMode: .direct, timeout: timeout)
+            return (task, .direct)
+        }
+
+        let primaryMode: ProxyMode = shouldPreferDirect() ? .direct : .system
+        let secondaryMode: ProxyMode = primaryMode == .system ? .direct : .system
+
+        return try await withThrowingTaskGroup(of: (URLSessionWebSocketTask, ProxyMode)?.self) { group in
+            // Attempt 1: primary route immediately.
+            group.addTask {
+                let task = try await EdgeTTS.openConfiguredWebSocket(proxyMode: primaryMode, timeout: timeout)
+                return (task, primaryMode)
+            }
+            // Attempt 2: race secondary route after 250ms if primary hasn't finished handshake.
+            group.addTask {
+                try await Task.sleep(for: Self.happyEyeballsDelay)
+                let task = try await EdgeTTS.openConfiguredWebSocket(proxyMode: secondaryMode, timeout: timeout)
+                return (task, secondaryMode)
+            }
+            // Guard deadline.
+            group.addTask {
+                try await Task.sleep(for: .milliseconds(Int(max(500, timeout * 1000))))
+                throw EdgeTTSError.timeout(timeout)
+            }
+
+            var lastError: Error = EdgeTTSError.timeout(timeout)
+            var remainingAttempts = 2
+            while let next = await { () -> Result<(URLSessionWebSocketTask, ProxyMode)?, Error>? in
+                do {
+                    guard let val = try await group.next() else { return nil }
+                    return .success(val)
+                } catch {
+                    return .failure(error)
+                }
+            }() {
+                switch next {
+                case .success(let winner?):
+                    group.cancelAll()
+                    recordWinningMode(winner.1, requested: proxyMode)
+                    return winner
+                case .success(nil):
+                    continue
+                case .failure(let err):
+                    if err is CancellationError { continue }
+                    lastError = err
+                    if case EdgeTTSError.timeout = err {
+                        group.cancelAll()
+                        throw err
+                    }
+                    remainingAttempts -= 1
+                    if remainingAttempts <= 0 {
+                        group.cancelAll()
+                        throw lastError
+                    }
+                }
+            }
+            group.cancelAll()
+            throw lastError
+        }
+    }
+}
+
 public enum EdgeTTS {
     private static let cacheTTL: TimeInterval = 24 * 60 * 60
+
+    private static let pathAudioNeedle = Array("Path:audio".utf8)
+    private static let contentTypeMPEGNeedle = Array("Content-Type:audio/mpeg".utf8)
+    private static let turnEndMarker = "Path:turn.end"
+
+    // Shared persistent URLSessions (DNS, TCP, TLS 1.3 session tickets stay warm).
+    private static let systemSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpMaximumConnectionsPerHost = 4
+        cfg.timeoutIntervalForRequest = 15
+        cfg.timeoutIntervalForResource = 60
+        return URLSession(configuration: cfg)
+    }()
+
+    private static let directSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpMaximumConnectionsPerHost = 4
+        cfg.timeoutIntervalForRequest = 15
+        cfg.timeoutIntervalForResource = 60
+        cfg.connectionProxyDictionary = [:]
+        return URLSession(configuration: cfg)
+    }()
+
+    private static func sharedSession(for proxyMode: ProxyMode) -> URLSession {
+        proxyMode == .direct ? directSession : systemSession
+    }
 
     public static let builtinFallbackVoices: [EdgeVoiceInfo] = [
         EdgeVoiceInfo(shortName: "zh-CN-XiaoxiaoNeural", friendlyName: "Xiaoxiao", locale: "zh-CN", gender: "Female", personalities: ["Warm"]),
@@ -109,6 +300,14 @@ public enum EdgeTTS {
         EdgeVoiceInfo(shortName: "en-US-BrianMultilingualNeural", friendlyName: "Brian", locale: "en-US", gender: "Male", personalities: ["Conversation", "Casual"]),
         EdgeVoiceInfo(shortName: "en-AU-WilliamMultilingualNeural", friendlyName: "William", locale: "en-AU", gender: "Male", personalities: ["Friendly"]),
     ]
+
+    public static func warmUp(proxyMode: ProxyMode = .system) async {
+        await EdgeWebSocketPool.shared.warmUp(proxyMode: proxyMode)
+    }
+
+    public static func invalidatePool() async {
+        await EdgeWebSocketPool.shared.invalidateAll()
+    }
 
     public static func loadCachedVoices() -> [EdgeVoiceInfo] {
         let url = VoicePaths.voicesCacheURL()
@@ -167,9 +366,7 @@ public enum EdgeTTS {
         req.setValue("*/*", forHTTPHeaderField: "Accept")
         req.setValue("muid=\(EdgeDRM.generateMUID());", forHTTPHeaderField: "Cookie")
 
-        let session = makeSession(proxyMode: proxyMode, timeout: timeout)
-        defer { session.finishTasksAndInvalidate() }
-
+        let session = sharedSession(for: proxyMode)
         let (data, response) = try await session.data(for: req)
         if let http = response as? HTTPURLResponse {
             if http.statusCode == 403 && !didRetrySkew,
@@ -219,6 +416,128 @@ public enum EdgeTTS {
         try data.write(to: VoicePaths.voicesCacheURL(), options: .atomic)
     }
 
+    /// Streams raw MP3 payload frames immediately as they arrive over a reused or Happy-Eyeballs WebSocket.
+    public static func synthesizeStream(
+        text: String,
+        voice: String,
+        rate: String,
+        volume: String,
+        pitch: String,
+        proxyMode: ProxyMode,
+        timeout: Double,
+        usePool: Bool = true
+    ) -> AsyncThrowingStream<Data, Error> {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return AsyncThrowingStream { $0.finish() }
+        }
+
+        let ssml = buildSSMLMessage(text: trimmed, voice: voice, rate: rate, volume: volume, pitch: pitch)
+        let ttfaTimeout = VoiceConfig.clampTimeout(timeout)
+        let stallTimeout = max(4.0, ttfaTimeout)
+
+        return AsyncThrowingStream { continuation in
+            let producer = Task {
+                var didRetryStale = false
+                var didRetrySkew = false
+
+                while !Task.isCancelled {
+                    let ws: URLSessionWebSocketTask
+                    let activeMode: ProxyMode
+                    let wasReused: Bool
+                    do {
+                        if usePool {
+                            (ws, activeMode, wasReused) = try await EdgeWebSocketPool.shared.acquire(
+                                proxyMode: proxyMode,
+                                timeout: ttfaTimeout,
+                                forceFresh: didRetryStale || didRetrySkew
+                            )
+                        } else {
+                            ws = try await openConfiguredWebSocket(proxyMode: proxyMode, timeout: ttfaTimeout)
+                            activeMode = proxyMode
+                            wasReused = false
+                        }
+                    } catch {
+                        continuation.finish(throwing: error)
+                        return
+                    }
+
+                    var receivedAudio = false
+                    var returnedToPool = false
+                    defer {
+                        if !returnedToPool {
+                            ws.cancel(with: .normalClosure, reason: nil)
+                        }
+                    }
+
+                    do {
+                        try await ws.send(.string(ssml))
+
+                        var turnEnded = false
+                        while !turnEnded {
+                            if Task.isCancelled {
+                                throw CancellationError()
+                            }
+                            let waitSec = receivedAudio ? stallTimeout : ttfaTimeout
+                            let message = try await receiveWithTimeout(ws: ws, timeout: waitSec)
+
+                            switch message {
+                            case .string(let payload):
+                                if payload.contains(turnEndMarker) {
+                                    turnEnded = true
+                                }
+                            case .data(let payload):
+                                if let audioSlice = extractAudioSlice(from: payload), !audioSlice.isEmpty {
+                                    receivedAudio = true
+                                    continuation.yield(audioSlice)
+                                }
+                            @unknown default:
+                                continue
+                            }
+                        }
+
+                        guard receivedAudio else {
+                            throw EdgeTTSError.noAudioReceived
+                        }
+
+                        if usePool {
+                            await EdgeWebSocketPool.shared.release(ws, mode: activeMode)
+                            returnedToPool = true
+                        }
+                        continuation.finish()
+                        return
+                    } catch is CancellationError {
+                        continuation.finish(throwing: CancellationError())
+                        return
+                    } catch {
+                        if !receivedAudio {
+                            if !didRetrySkew,
+                               let http = ws.response as? HTTPURLResponse,
+                               http.statusCode == 403,
+                               let dateHeader = http.value(forHTTPHeaderField: "Date"),
+                               EdgeDRM.adjustClockSkew(serverDateHeader: dateHeader) {
+                                didRetrySkew = true
+                                continue
+                            }
+                            if wasReused && !didRetryStale {
+                                didRetryStale = true
+                                continue
+                            }
+                        }
+                        continuation.finish(throwing: error)
+                        return
+                    }
+                }
+                continuation.finish(throwing: CancellationError())
+            }
+
+            continuation.onTermination = { _ in
+                producer.cancel()
+            }
+        }
+    }
+
+    /// Convenience helper collecting the streamed MP3 bytes into one `Data` buffer.
     public static func synthesizeChunk(
         text: String,
         voice: String,
@@ -228,85 +547,25 @@ public enum EdgeTTS {
         proxyMode: ProxyMode,
         timeout: Double
     ) async throws -> Data {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return Data() }
-
-        let modesToTry: [ProxyMode] = proxyMode == .system ? [.system, .direct] : [.direct]
-        let deadline = Date().addingTimeInterval(timeout)
-        var lastError: Error = EdgeTTSError.timeout(timeout)
-
-        for (index, mode) in modesToTry.enumerated() {
-            let remaining = deadline.timeIntervalSinceNow
-            if remaining <= 0.4 {
-                break
-            }
-            let attemptTimeout = (modesToTry.count > 1 && index == 0)
-                ? min(remaining, max(2.2, timeout * 0.6))
-                : remaining
-
-            do {
-                return try await synthesizeWithTimeout(
-                    text: trimmed,
-                    voice: voice,
-                    rate: rate,
-                    volume: volume,
-                    pitch: pitch,
-                    proxyMode: mode,
-                    timeout: attemptTimeout
-                )
-            } catch {
-                lastError = error
-                if Task.isCancelled {
-                    throw CancellationError()
-                }
-            }
+        var collected = Data()
+        for try await slice in synthesizeStream(
+            text: text,
+            voice: voice,
+            rate: rate,
+            volume: volume,
+            pitch: pitch,
+            proxyMode: proxyMode,
+            timeout: timeout
+        ) {
+            collected.append(slice)
         }
-        throw lastError
+        return collected
     }
 
-    private static func synthesizeWithTimeout(
-        text: String,
-        voice: String,
-        rate: String,
-        volume: String,
-        pitch: String,
+    fileprivate static func openConfiguredWebSocket(
         proxyMode: ProxyMode,
         timeout: TimeInterval
-    ) async throws -> Data {
-        try await withThrowingTaskGroup(of: Data.self) { group in
-            group.addTask {
-                try await synthesizeAttempt(
-                    text: text,
-                    voice: voice,
-                    rate: rate,
-                    volume: volume,
-                    pitch: pitch,
-                    proxyMode: proxyMode,
-                    timeout: timeout
-                )
-            }
-            group.addTask {
-                try await Task.sleep(nanoseconds: UInt64(max(0.5, timeout) * 1_000_000_000))
-                throw EdgeTTSError.timeout(timeout)
-            }
-            guard let result = try await group.next() else {
-                throw EdgeTTSError.noAudioReceived
-            }
-            group.cancelAll()
-            return result
-        }
-    }
-
-    private static func synthesizeAttempt(
-        text: String,
-        voice: String,
-        rate: String,
-        volume: String,
-        pitch: String,
-        proxyMode: ProxyMode,
-        timeout: TimeInterval,
-        didRetrySkew: Bool = false
-    ) async throws -> Data {
+    ) async throws -> URLSessionWebSocketTask {
         let connId = EdgeDRM.generateConnectID()
         let gec = EdgeDRM.generateSecMsGEC()
         let urlString = "\(EdgeDRM.wssURL)&ConnectionId=\(connId)&Sec-MS-GEC=\(gec)&Sec-MS-GEC-Version=\(EdgeDRM.secMsGecVersion)"
@@ -322,13 +581,8 @@ public enum EdgeTTS {
         request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
         request.setValue("muid=\(EdgeDRM.generateMUID());", forHTTPHeaderField: "Cookie")
 
-        let session = makeSession(proxyMode: proxyMode, timeout: timeout)
+        let session = sharedSession(for: proxyMode)
         let wsTask = session.webSocketTask(with: request)
-        defer {
-            wsTask.cancel(with: .normalClosure, reason: nil)
-            session.finishTasksAndInvalidate()
-        }
-
         wsTask.resume()
 
         let timestamp = EdgeDRM.jsUTCDateString()
@@ -339,8 +593,82 @@ public enum EdgeTTS {
             #"{"context":{"synthesis":{"audio":{"metadataoptions":{"sentenceBoundaryEnabled":"true","wordBoundaryEnabled":"false"},"outputFormat":"audio-24khz-48kbitrate-mono-mp3"}}}}"# +
             "\r\n"
 
-        try await wsTask.send(.string(speechConfigMsg))
+        do {
+            try await sendWithTimeout(ws: wsTask, message: .string(speechConfigMsg), timeout: timeout)
+            return wsTask
+        } catch {
+            wsTask.cancel(with: .normalClosure, reason: nil)
+            throw error
+        }
+    }
 
+    private static func sendWithTimeout(
+        ws: URLSessionWebSocketTask,
+        message: URLSessionWebSocketTask.Message,
+        timeout: TimeInterval
+    ) async throws {
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask {
+                try await ws.send(message)
+            }
+            group.addTask {
+                try await Task.sleep(for: .milliseconds(Int(max(500, timeout * 1000))))
+                throw EdgeTTSError.timeout(timeout)
+            }
+            _ = try await group.next()
+            group.cancelAll()
+        }
+    }
+
+    private static func receiveWithTimeout(
+        ws: URLSessionWebSocketTask,
+        timeout: TimeInterval
+    ) async throws -> URLSessionWebSocketTask.Message {
+        try await withThrowingTaskGroup(of: URLSessionWebSocketTask.Message.self) { group in
+            group.addTask {
+                try await ws.receive()
+            }
+            group.addTask {
+                try await Task.sleep(for: .milliseconds(Int(max(500, timeout * 1000))))
+                throw EdgeTTSError.timeout(timeout)
+            }
+            guard let msg = try await group.next() else {
+                throw EdgeTTSError.noAudioReceived
+            }
+            group.cancelAll()
+            return msg
+        }
+    }
+
+    /// Zero-copy header inspection directly on raw binary frame bytes.
+    @inline(__always)
+    static func extractAudioSlice(from payload: Data) -> Data? {
+        guard payload.count >= 2 else { return nil }
+        let start = payload.startIndex
+        let headerLength = (Int(payload[start]) << 8) | Int(payload[start + 1])
+        let dataOffset = 2 + headerLength
+        guard dataOffset < payload.count else { return nil }
+
+        let isAudioMPEG = payload.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            let hdrPtr = base.advanced(by: 2)
+            let hdrLen = headerLength
+            let hasPathAudio = memmem(hdrPtr, hdrLen, pathAudioNeedle, pathAudioNeedle.count) != nil
+            guard hasPathAudio else { return false }
+            return memmem(hdrPtr, hdrLen, contentTypeMPEGNeedle, contentTypeMPEGNeedle.count) != nil
+        }
+        guard isAudioMPEG else { return nil }
+        return payload[(start + dataOffset)..<payload.endIndex]
+    }
+
+    private static func buildSSMLMessage(
+        text: String,
+        voice: String,
+        rate: String,
+        volume: String,
+        pitch: String
+    ) -> String {
+        let timestamp = EdgeDRM.jsUTCDateString()
         let escaped = xmlEscape(removeIncompatibleChars(text))
         let ssml =
             "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'>" +
@@ -349,81 +677,11 @@ public enum EdgeTTS {
             "\(escaped)" +
             "</prosody></voice></speak>"
         let requestId = EdgeDRM.generateConnectID()
-        let ssmlMsg =
-            "X-RequestId:\(requestId)\r\n" +
+        return "X-RequestId:\(requestId)\r\n" +
             "Content-Type:application/ssml+xml\r\n" +
             "X-Timestamp:\(timestamp)Z\r\n" +
             "Path:ssml\r\n\r\n" +
             ssml
-
-        try await wsTask.send(.string(ssmlMsg))
-
-        var audioData = Data()
-        var turnEnded = false
-
-        while !turnEnded {
-            if Task.isCancelled {
-                throw CancellationError()
-            }
-            let message: URLSessionWebSocketTask.Message
-            do {
-                message = try await wsTask.receive()
-            } catch {
-                if !didRetrySkew,
-                   let http = wsTask.response as? HTTPURLResponse,
-                   http.statusCode == 403,
-                   let dateHeader = http.value(forHTTPHeaderField: "Date"),
-                   EdgeDRM.adjustClockSkew(serverDateHeader: dateHeader) {
-                    return try await synthesizeAttempt(
-                        text: text,
-                        voice: voice,
-                        rate: rate,
-                        volume: volume,
-                        pitch: pitch,
-                        proxyMode: proxyMode,
-                        timeout: timeout,
-                        didRetrySkew: true
-                    )
-                }
-                throw error
-            }
-
-            switch message {
-            case .string(let payload):
-                if payload.contains("Path:turn.end") {
-                    turnEnded = true
-                }
-            case .data(let payload):
-                guard payload.count >= 2 else { continue }
-                let headerLength = (Int(payload[0]) << 8) | Int(payload[1])
-                let dataStart = 2 + headerLength
-                guard dataStart <= payload.count else { continue }
-                let headerBytes = payload.subdata(in: 2..<dataStart)
-                let headerString = String(data: headerBytes, encoding: .utf8) ?? ""
-                guard headerString.contains("Path:audio") else { continue }
-                if dataStart < payload.count {
-                    guard headerString.contains("Content-Type:audio/mpeg") else { continue }
-                    audioData.append(payload.subdata(in: dataStart..<payload.count))
-                }
-            @unknown default:
-                continue
-            }
-        }
-
-        guard !audioData.isEmpty else {
-            throw EdgeTTSError.noAudioReceived
-        }
-        return audioData
-    }
-
-    private static func makeSession(proxyMode: ProxyMode, timeout: TimeInterval) -> URLSession {
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = timeout
-        cfg.timeoutIntervalForResource = timeout + 2
-        if proxyMode == .direct {
-            cfg.connectionProxyDictionary = [:]
-        }
-        return URLSession(configuration: cfg)
     }
 
     private static func removeIncompatibleChars(_ text: String) -> String {

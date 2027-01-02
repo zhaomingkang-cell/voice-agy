@@ -7,14 +7,27 @@ let package = Package(
         .macOS(.v14)
     ],
     products: [
-        .executable(name: "VoiceAgy", targets: ["VoiceAgyApp"])
+        .executable(name: "VoiceAgy", targets: ["VoiceAgyApp"]),
+        .executable(name: "VoiceAgyCLI", targets: ["VoiceAgyCLI"])
     ],
     targets: [
         .target(
-            name: "VoiceAgyCore"
+            name: "VoiceAgyHookCore"
+        ),
+        .target(
+            name: "VoiceAgyCore",
+            dependencies: ["VoiceAgyHookCore"]
+        ),
+        .executableTarget(
+            name: "VoiceAgyCLI",
+            dependencies: ["VoiceAgyHookCore"]
         ),
         .executableTarget(
             name: "VoiceAgyApp",
+            dependencies: ["VoiceAgyCore"]
+        ),
+        .executableTarget(
+            name: "VoiceAgyBench",
             dependencies: ["VoiceAgyCore"]
         ),
         .testTarget(

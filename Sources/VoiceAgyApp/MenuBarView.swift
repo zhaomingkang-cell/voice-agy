@@ -8,16 +8,25 @@ struct VoiceAgyMenuBarApp: App {
         MenuBarExtra {
             MenuBarPanelView(store: store)
         } label: {
-            Image(systemName: menuBarIconName)
+            MenuBarLabelView(store: store, engine: store.engine)
         }
         .menuBarExtraStyle(.window)
+    }
+}
+
+private struct MenuBarLabelView: View {
+    @ObservedObject var store: AppStore
+    @ObservedObject var engine: SpeechEngine
+
+    var body: some View {
+        Image(systemName: menuBarIconName)
     }
 
     private var menuBarIconName: String {
         if !store.config.enabled {
             return "speaker.slash.fill"
         }
-        switch store.engine.playbackState {
+        switch engine.playbackState {
         case .synthesizing, .playing:
             return "waveform"
         case .paused:
@@ -33,7 +42,7 @@ struct MenuBarPanelView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            headerBar
+            MenuBarHeaderBar(store: store, engine: store.engine)
 
             Picker("面板", selection: $store.activeTab) {
                 ForEach(AppStore.PanelTab.allCases, id: \.self) { tab in
@@ -53,27 +62,40 @@ struct MenuBarPanelView: View {
                 SettingsTabView(store: store)
             }
 
-            if !store.statusNote.isEmpty {
-                Text(store.statusNote)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-            } else if !store.engine.lastError.isEmpty {
-                Text("上次异常: \(store.engine.lastError)")
-                    .font(.caption2)
-                    .foregroundStyle(.orange)
-                    .lineLimit(2)
-            }
+            MenuBarFooterNoteView(store: store, engine: store.engine)
         }
         .padding(12)
         .frame(width: 320)
         .onAppear {
-            store.config = VoiceConfig.load()
-            store.systemVoices = SpeechEngine.availableSystemVoices()
+            store.reloadConfigIfChanged()
         }
     }
+}
 
-    private var headerBar: some View {
+private struct MenuBarFooterNoteView: View {
+    @ObservedObject var store: AppStore
+    @ObservedObject var engine: SpeechEngine
+
+    var body: some View {
+        if !store.statusNote.isEmpty {
+            Text(store.statusNote)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+        } else if !engine.lastError.isEmpty {
+            Text("上次异常: \(engine.lastError)")
+                .font(.caption2)
+                .foregroundStyle(.orange)
+                .lineLimit(2)
+        }
+    }
+}
+
+private struct MenuBarHeaderBar: View {
+    @ObservedObject var store: AppStore
+    @ObservedObject var engine: SpeechEngine
+
+    var body: some View {
         HStack(spacing: 6) {
             Image(systemName: store.config.enabled ? "speaker.wave.2.fill" : "speaker.slash.fill")
                 .foregroundStyle(store.config.enabled ? Color.accentColor : Color.secondary)
@@ -83,19 +105,19 @@ struct MenuBarPanelView: View {
 
             statusBadge
 
-            if !store.engine.pendingQueue.isEmpty {
-                Text("+\(store.engine.pendingQueue.count)")
+            if !engine.pendingQueue.isEmpty {
+                Text("+\(engine.pendingQueue.count)")
                     .font(.caption2.monospacedDigit().weight(.semibold))
                     .padding(.horizontal, 5)
                     .padding(.vertical, 2)
                     .background(Color.accentColor.opacity(0.16), in: Capsule())
                     .foregroundStyle(Color.accentColor)
-                    .help("队列中还有 \(store.engine.pendingQueue.count) 条待播报")
+                    .help("队列中还有 \(engine.pendingQueue.count) 条待播报")
             }
 
             Spacer()
 
-            if !store.engine.pendingQueue.isEmpty {
+            if !engine.pendingQueue.isEmpty {
                 Button {
                     store.skipCurrent()
                 } label: {
@@ -107,24 +129,24 @@ struct MenuBarPanelView: View {
             }
 
             Button {
-                store.engine.togglePause()
+                engine.togglePause()
             } label: {
-                Image(systemName: store.engine.playbackState == .paused ? "play.fill" : "pause.fill")
+                Image(systemName: engine.playbackState == .paused ? "play.fill" : "pause.fill")
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(store.engine.playbackState != .playing && store.engine.playbackState != .paused)
-            .help(store.engine.playbackState == .paused ? "继续播报" : "暂停播报")
+            .disabled(engine.playbackState != .playing && engine.playbackState != .paused)
+            .help(engine.playbackState == .paused ? "继续播报" : "暂停播报")
 
             Button {
-                store.engine.stop()
+                engine.stop()
                 store.statusNote = "已停止播报"
             } label: {
                 Image(systemName: "stop.fill")
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(store.engine.playbackState == .idle)
+            .disabled(engine.playbackState == .idle)
             .help("停止当前播报")
 
             Toggle("", isOn: Binding(
@@ -138,7 +160,7 @@ struct MenuBarPanelView: View {
     }
 
     private var statusBadge: some View {
-        let state = store.engine.playbackState
+        let state = engine.playbackState
         let text = store.config.enabled ? state.displayName : "已静音"
         let color: Color = {
             if !store.config.enabled { return .secondary }
@@ -201,31 +223,7 @@ private struct ControlTabView: View {
                 .buttonStyle(.borderedProminent)
                 .controlSize(.regular)
 
-                if store.engine.recentHistory.count > 1 {
-                    Menu {
-                        ForEach(Array(store.engine.recentHistory.enumerated()), id: \.offset) { idx, item in
-                            Button {
-                                store.replayHistory(index: idx)
-                            } label: {
-                                Text(String(item.prefix(26)) + (item.count > 26 ? "…" : ""))
-                            }
-                        }
-                    } label: {
-                        Label("重播", systemImage: "arrow.counterclockwise")
-                    } primaryAction: {
-                        store.replayHistory(index: 0)
-                    }
-                    .controlSize(.regular)
-                } else {
-                    Button {
-                        store.replayHistory(index: 0)
-                    } label: {
-                        Label("重播", systemImage: "arrow.counterclockwise")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.regular)
-                    .disabled(store.engine.lastSpokenText.isEmpty)
-                }
+                ReplayControlButton(store: store, engine: store.engine)
             }
         }
     }
@@ -247,25 +245,28 @@ private struct ControlTabView: View {
             VStack(alignment: .leading, spacing: 6) {
                 TextField("服务地址 (/v1/audio/speech)", text: Binding(
                     get: { store.config.httpTTSBaseURL },
-                    set: { val in store.updateConfig { $0.httpTTSBaseURL = val } }
+                    set: { val in store.updateConfig({ $0.httpTTSBaseURL = val }, debounceSave: true) }
                 ))
                 .textFieldStyle(.roundedBorder)
                 .controlSize(.small)
+                .onSubmit { store.flushConfigSave() }
 
                 HStack(spacing: 6) {
                     TextField("模型", text: Binding(
                         get: { store.config.httpTTSModel },
-                        set: { val in store.updateConfig { $0.httpTTSModel = val } }
+                        set: { val in store.updateConfig({ $0.httpTTSModel = val }, debounceSave: true) }
                     ))
                     .textFieldStyle(.roundedBorder)
                     .controlSize(.small)
+                    .onSubmit { store.flushConfigSave() }
 
                     TextField("音色", text: Binding(
                         get: { store.config.httpTTSVoice },
-                        set: { val in store.updateConfig { $0.httpTTSVoice = val } }
+                        set: { val in store.updateConfig({ $0.httpTTSVoice = val }, debounceSave: true) }
                     ))
                     .textFieldStyle(.roundedBorder)
                     .controlSize(.small)
+                    .onSubmit { store.flushConfigSave() }
                 }
 
                 HStack(spacing: 6) {
@@ -406,7 +407,7 @@ private struct ControlTabView: View {
 
     @ViewBuilder
     private var edgeVoiceRows: some View {
-        let filtered = filteredEdgeVoices
+        let filtered = store.filteredEdgeVoices
         if filtered.isEmpty {
             Text("没有匹配的音色")
                 .font(.caption)
@@ -429,7 +430,7 @@ private struct ControlTabView: View {
 
     @ViewBuilder
     private var systemVoiceRows: some View {
-        let filtered = filteredSystemVoices
+        let filtered = store.filteredSystemVoices
         if filtered.isEmpty {
             Text("没有匹配的系统语音")
                 .font(.caption)
@@ -450,46 +451,6 @@ private struct ControlTabView: View {
         }
     }
 
-    private var filteredEdgeVoices: [EdgeVoiceInfo] {
-        let query = voiceSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return store.edgeVoices.filter { voice in
-            let matchesFilter: Bool = {
-                switch voiceFilter {
-                case .chinese: return voice.isChinese
-                case .multilingual: return voice.isMultilingual
-                case .english: return voice.isEnglish
-                case .favorites: return store.isFavorite(voice.shortName)
-                case .all: return true
-                }
-            }()
-            guard matchesFilter else { return false }
-            if query.isEmpty { return true }
-            return voice.shortName.lowercased().contains(query)
-                || voice.displaySubtitle.lowercased().contains(query)
-                || voice.friendlyName.lowercased().contains(query)
-        }
-    }
-
-    private var filteredSystemVoices: [SystemVoiceInfo] {
-        let query = voiceSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return store.systemVoices.filter { voice in
-            let matchesFilter: Bool = {
-                switch voiceFilter {
-                case .chinese: return voice.isChinese
-                case .multilingual: return true
-                case .english: return voice.isEnglish
-                case .favorites: return store.isFavorite(voice.identifier)
-                case .all: return true
-                }
-            }()
-            guard matchesFilter else { return false }
-            if query.isEmpty { return true }
-            return voice.name.lowercased().contains(query)
-                || voice.language.lowercased().contains(query)
-                || voice.qualityLabel.lowercased().contains(query)
-        }
-    }
-
     private var prosodySection: some View {
         VStack(alignment: .leading, spacing: 6) {
             VStack(alignment: .leading, spacing: 2) {
@@ -504,10 +465,11 @@ private struct ControlTabView: View {
                 Slider(
                     value: Binding(
                         get: { ProsodyParser.parsePercent(store.config.rate, fallback: 15) },
-                        set: { val in store.updateConfig { $0.rate = ProsodyParser.formatPercent(val) } }
+                        set: { val in store.updateConfig({ $0.rate = ProsodyParser.formatPercent(val) }, debounceSave: true) }
                     ),
                     in: -30...60,
-                    step: 5
+                    step: 5,
+                    onEditingChanged: { editing in if !editing { store.flushConfigSave() } }
                 )
                 HStack(spacing: 4) {
                     ForEach(ratePresets, id: \.0) { label, pct in
@@ -535,10 +497,11 @@ private struct ControlTabView: View {
                     Slider(
                         value: Binding(
                             get: { ProsodyParser.parsePercent(store.config.volume, fallback: 0) },
-                            set: { val in store.updateConfig { $0.volume = ProsodyParser.formatPercent(val) } }
+                            set: { val in store.updateConfig({ $0.volume = ProsodyParser.formatPercent(val) }, debounceSave: true) }
                         ),
                         in: -50...50,
-                        step: 5
+                        step: 5,
+                        onEditingChanged: { editing in if !editing { store.flushConfigSave() } }
                     )
                 }
 
@@ -554,13 +517,47 @@ private struct ControlTabView: View {
                     Slider(
                         value: Binding(
                             get: { ProsodyParser.parseHz(store.config.pitch, fallback: 0) },
-                            set: { val in store.updateConfig { $0.pitch = ProsodyParser.formatHz(val) } }
+                            set: { val in store.updateConfig({ $0.pitch = ProsodyParser.formatHz(val) }, debounceSave: true) }
                         ),
                         in: -20...20,
-                        step: 2
+                        step: 2,
+                        onEditingChanged: { editing in if !editing { store.flushConfigSave() } }
                     )
                 }
             }
+        }
+    }
+}
+
+private struct ReplayControlButton: View {
+    @ObservedObject var store: AppStore
+    @ObservedObject var engine: SpeechEngine
+
+    var body: some View {
+        if engine.recentHistory.count > 1 {
+            Menu {
+                ForEach(Array(engine.recentHistory.enumerated()), id: \.offset) { idx, item in
+                    Button {
+                        store.replayHistory(index: idx)
+                    } label: {
+                        Text(String(item.prefix(26)) + (item.count > 26 ? "…" : ""))
+                    }
+                }
+            } label: {
+                Label("重播", systemImage: "arrow.counterclockwise")
+            } primaryAction: {
+                store.replayHistory(index: 0)
+            }
+            .controlSize(.regular)
+        } else {
+            Button {
+                store.replayHistory(index: 0)
+            } label: {
+                Label("重播", systemImage: "arrow.counterclockwise")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.regular)
+            .disabled(engine.lastSpokenText.isEmpty)
         }
     }
 }
@@ -689,17 +686,19 @@ private struct SettingsTabView: View {
                             if store.config.summaryProvider == .auto || store.config.summaryProvider == .openaiCompat {
                                 TextField("兼容 LLM 地址 (如 http://127.0.0.1:11434)", text: Binding(
                                     get: { store.config.summaryBaseURL },
-                                    set: { val in store.updateConfig { $0.summaryBaseURL = val } }
+                                    set: { val in store.updateConfig({ $0.summaryBaseURL = val }, debounceSave: true) }
                                 ))
                                 .textFieldStyle(.roundedBorder)
                                 .controlSize(.small)
+                                .onSubmit { store.flushConfigSave() }
 
                                 TextField("模型名称 (如 qwen3:1.7b)", text: Binding(
                                     get: { store.config.summaryModel },
-                                    set: { val in store.updateConfig { $0.summaryModel = val } }
+                                    set: { val in store.updateConfig({ $0.summaryModel = val }, debounceSave: true) }
                                 ))
                                 .textFieldStyle(.roundedBorder)
                                 .controlSize(.small)
+                                .onSubmit { store.flushConfigSave() }
 
                                 HStack(spacing: 4) {
                                     SecureField(
@@ -772,10 +771,11 @@ private struct SettingsTabView: View {
                     if !store.config.truncationSuffix.isEmpty {
                         TextField("截断提示语", text: Binding(
                             get: { store.config.truncationSuffix },
-                            set: { val in store.updateConfig { $0.truncationSuffix = val } }
+                            set: { val in store.updateConfig({ $0.truncationSuffix = val }, debounceSave: true) }
                         ))
                         .textFieldStyle(.roundedBorder)
                         .controlSize(.small)
+                        .onSubmit { store.flushConfigSave() }
                     }
                 }
 

@@ -743,6 +743,227 @@ struct VoiceAgyCoreTests {
         MockHTTPTTSURLProtocol.handler = nil
     }
 
+    // MARK: - Performance & Root-Cause Refactored Suites
+
+    @Test("StreamingAudioPlayer parses chunked WAV stream before EOF and stops cleanly")
+    func streamingAudioPlayerWAVStreamingAndStop() async throws {
+        // Minimal 16kHz mono 16-bit PCM WAV (0.15s of silence = 4800 bytes PCM)
+        let sampleRate: UInt32 = 16000
+        let pcmBytes = 4800
+        var wav = Data()
+        wav.append(contentsOf: "RIFF".utf8)
+        var chunkSize = UInt32(36 + pcmBytes).littleEndian
+        wav.append(Data(bytes: &chunkSize, count: 4))
+        wav.append(contentsOf: "WAVEfmt ".utf8)
+        var subchunk1 = UInt32(16).littleEndian
+        wav.append(Data(bytes: &subchunk1, count: 4))
+        var audioFormat = UInt16(1).littleEndian
+        var numChannels = UInt16(1).littleEndian
+        var sr = sampleRate.littleEndian
+        var byteRate = (sampleRate * 2).littleEndian
+        var blockAlign = UInt16(2).littleEndian
+        var bitsPerSample = UInt16(16).littleEndian
+        wav.append(Data(bytes: &audioFormat, count: 2))
+        wav.append(Data(bytes: &numChannels, count: 2))
+        wav.append(Data(bytes: &sr, count: 4))
+        wav.append(Data(bytes: &byteRate, count: 4))
+        wav.append(Data(bytes: &blockAlign, count: 2))
+        wav.append(Data(bytes: &bitsPerSample, count: 2))
+        wav.append(contentsOf: "data".utf8)
+        var dataSize = UInt32(pcmBytes).littleEndian
+        wav.append(Data(bytes: &dataSize, count: 4))
+        wav.append(Data(repeating: 0, count: pcmBytes))
+
+        let player = try StreamingAudioPlayer(fileTypeHint: StreamingAudioPlayer.fileTypeHint(forFormat: "wav"), volume: 0.0)
+        // Feed in tiny 512-byte chunks before finishInput()
+        var offset = 0
+        while offset < wav.count {
+            let end = min(offset + 512, wav.count)
+            try player.feed(wav.subdata(in: offset..<end))
+            offset = end
+        }
+        #expect(player.packetsEnqueued > 0)
+        player.pause()
+        player.resume()
+        player.stopImmediately()
+        await player.waitUntilFinished()
+
+        // Also test zero-packet finishInput() never hangs
+        let emptyPlayer = try StreamingAudioPlayer(fileTypeHint: StreamingAudioPlayer.fileTypeHint(forFormat: "mp3"), volume: 0.0)
+        emptyPlayer.finishInput()
+        await emptyPlayer.waitUntilFinished()
+    }
+
+    @Test("TranscriptReader reverse scanner handles >64KB lines, UTF-8 boundaries, and prose USER_INPUT")
+    func transcriptReaderReverseScanEdgeCases() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("va-tr-rev-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let tr = dir.appendingPathComponent("transcript.jsonl")
+        let full = dir.appendingPathComponent("transcript_full.jsonl")
+
+        // 150KB single reply spanning 3x 64KB chunks with multi-byte UTF-8 and literal "USER_INPUT" in prose
+        let longReply = String(repeating: "中文测试边界内容。", count: 5600) + " 这句话提到 USER_INPUT 但不是用户输入事件。"
+        let lines = [
+            #"{"type":"USER_INPUT","step_index":1,"content":"问题1"}"#,
+            #"{"type":"PLANNER_RESPONSE","step_index":2,"content":"\#(longReply)"}"#,
+            #"{"type":"PLANNER_RESPONSE","step_index":3,"content":"   "}"#,
+            #"{"type":"LOG","step_index":4,"content":"\#(String(repeating: "x", count: 70000))"}"#,
+        ]
+        try (lines.joined(separator: "\n") + "\n").write(to: tr, atomically: true, encoding: .utf8)
+        let extracted = TranscriptReader.extractLatestReply(from: tr.path)
+        #expect(extracted == longReply)
+
+        // Test reverse lookup in transcript_full.jsonl with large gap after matching step
+        let lines2 = [
+            #"{"type":"USER_INPUT","step_index":10,"content":"问题2"}"#,
+            #"{"type":"PLANNER_RESPONSE","step_index":11,"content":"截断","truncated_fields":["content"]}"#,
+        ]
+        try (lines2.joined(separator: "\n") + "\n").write(to: tr, atomically: true, encoding: .utf8)
+        let fullLines = [
+            #"{"type":"PLANNER_RESPONSE","step_index":11,"content":"完整长回复11"}"#,
+            #"{"type":"LOG","step_index":12,"content":"\#(String(repeating: "z", count: 90000))"}"#,
+        ]
+        try (fullLines.joined(separator: "\n") + "\n").write(to: full, atomically: true, encoding: .utf8)
+        #expect(TranscriptReader.extractLatestReply(from: tr.path) == "完整长回复11")
+    }
+
+    @Test("TextCleaner UTF-8 scanner handles unclosed fences, 200KB stress, and analyzeForSpeech")
+    func textCleanerUTF8EdgeCasesAndStress() {
+        let unclosed = "前置说明。\n```swift\nlet a = 1\n<spoken>不要提取</spoken>\n未闭合"
+        let res = TextCleaner.analyzeForSpeech(unclosed, config: VoiceConfig())
+        #expect(!res.hasExplicitSpokenTag)
+        #expect(res.cleanedText == "前置说明。")
+
+        let arrowAndAlert = "> [!NOTE] 核心路径 /a/b/c/Demo.swift -> 已完成\n- 条目一 => 通过\n- **粗体** → 正常"
+        let cleaned = TextCleaner.cleanMarkdownForSpeech(arrowAndAlert, mode: .full)
+        #expect(cleaned.contains("Demo.swift，已完成"))
+        #expect(cleaned.contains("条目一，通过"))
+        #expect(cleaned.contains("粗体，正常"))
+        #expect(!cleaned.contains("[!NOTE]"))
+
+        let block = "### 标题\n\n正文含 [链接](https://example.com) 和 `swift build`。\n\n```js\nconsole.log(1)\n```\n\n"
+        let huge = String(repeating: block, count: 2000) + "\n## 结论\n压力测试通过。"
+        let summary = TextCleaner.extractHeuristicSummary(huge, maxChars: 160, suffix: "。")
+        #expect(summary.contains("压力测试通过"))
+    }
+
+    @Test("IPCServer handles 16 concurrent clients and 512KB payload without truncation")
+    func ipcAsyncConcurrencyAndLargePayload() async throws {
+        let sockURL = URL(fileURLWithPath: "/tmp/va-conc-\(String(UUID().uuidString.prefix(8))).sock")
+        defer { unlink(sockURL.path) }
+
+        let server = IPCServer(socketURL: sockURL) { req in
+            if req.cmd == "slow" {
+                try? await Task.sleep(for: .milliseconds(120))
+            }
+            return IPCResponse(ok: true, state: "idle", message: "\(req.cmd):\(req.rawText?.utf8.count ?? 0)")
+        }
+        try server.start()
+        defer { server.stop() }
+
+        let bigText = String(repeating: "A", count: 512 * 1024)
+        let results = await withTaskGroup(of: IPCResponse?.self) { group in
+            for i in 0..<16 {
+                group.addTask {
+                    let req: IPCRequest
+                    if i == 0 {
+                        req = IPCRequest(cmd: "slow")
+                    } else if i == 1 {
+                        req = IPCRequest(cmd: "big", text: "ok", rawText: bigText)
+                    } else {
+                        req = IPCRequest(cmd: "fast-\(i)")
+                    }
+                    return IPCClient.send(req, socketURL: sockURL, timeoutMs: 1500)
+                }
+            }
+            var out: [IPCResponse?] = []
+            for await r in group { out.append(r) }
+            return out
+        }
+        #expect(results.count == 16)
+        #expect(results.allSatisfy { $0?.ok == true })
+        #expect(results.contains { $0?.message == "big:\(512 * 1024)" })
+        #expect(results.contains { $0?.message == "slow:0" })
+    }
+
+    @Test("EdgeDRM POSIX date formatting, MUID hex, and zero-copy frame parser")
+    func edgeDRMAndFrameSliceHelpers() {
+        let fixed = Date(timeIntervalSince1970: 1_700_000_000.0)
+        #expect(EdgeDRM.jsUTCDateString(date: fixed) == "Tue Nov 14 2023 22:13:20 GMT+0000 (Coordinated Universal Time)")
+
+        let muid = EdgeDRM.generateMUID()
+        #expect(muid.count == 32)
+        #expect(muid.allSatisfy { ("0"..."9").contains($0) || ("A"..."F").contains($0) })
+
+        let header = "X-RequestId:abc\r\nContent-Type:audio/mpeg\r\nPath:audio\r\n"
+        var frame = Data([UInt8(header.utf8.count >> 8), UInt8(header.utf8.count & 0xFF)])
+        frame.append(contentsOf: header.utf8)
+        let fakeMP3 = Data([0xFF, 0xF3, 0x48, 0xC4])
+        frame.append(fakeMP3)
+        #expect(EdgeTTS.extractAudioSlice(from: frame) == fakeMP3)
+
+        let badHeader = "Content-Type:application/json\r\nPath:turn.end\r\n"
+        var badFrame = Data([UInt8(badHeader.utf8.count >> 8), UInt8(badHeader.utf8.count & 0xFF)])
+        badFrame.append(contentsOf: badHeader.utf8)
+        badFrame.append(contentsOf: "{}".utf8)
+        #expect(EdgeTTS.extractAudioSlice(from: badFrame) == nil)
+    }
+
+    @Test("SpeechSummarizer streams SSE chunks, strips split <think> tags, and emits sentences")
+    func speechSummarizerSSEStreaming() async {
+        let mockConfig = URLSessionConfiguration.ephemeral
+        mockConfig.protocolClasses = [MockSummarySSEURLProtocol.self]
+        let mockSession = URLSession(configuration: mockConfig)
+
+        let sse = [
+            #"data: {"choices":[{"delta":{"content":"<thi"}}]}"#,
+            #"data: {"choices":[{"delta":{"content":"nk>内部推理过程</thi"}}]}"#,
+            #"data: {"choices":[{"delta":{"content":"nk>已完成核心重构。"}}]}"#,
+            #"data: {"choices":[{"delta":{"content":"所有测试均已通过。"}}]}"#,
+            #"data: [DONE]"#,
+        ].joined(separator: "\n\n") + "\n\n"
+
+        MockSummarySSEURLProtocol.handler = { req in
+            let resp = HTTPURLResponse(
+                url: req.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "text/event-stream"]
+            )!
+            return (resp, Data(sse.utf8))
+        }
+        defer { MockSummarySSEURLProtocol.handler = nil }
+
+        let cfg = VoiceConfig(
+            speechMode: .aiSummary,
+            preferSpokenTag: false,
+            summaryProvider: .openaiCompat,
+            summaryBaseURL: "http://127.0.0.1:11434",
+            summaryModel: "qwen3:1.7b"
+        )
+        let longText = String(repeating: "背景说明内容。", count: 12) + "\n已完成核心重构，所有测试均已通过。"
+        var sentences: [String] = []
+        var completed: SummaryResult?
+        for await ev in SpeechSummarizer.summarizeStream(
+            rawText: longText,
+            fallbackCleanedText: longText,
+            config: cfg,
+            apiKey: nil,
+            session: mockSession
+        ) {
+            switch ev {
+            case .sentence(let s): sentences.append(s)
+            case .completed(let r): completed = r
+            }
+        }
+        #expect(sentences == ["已完成核心重构。", "所有测试均已通过。"])
+        #expect(completed?.tier == .openaiCompat)
+        #expect(completed?.text == "已完成核心重构。 所有测试均已通过。")
+    }
+
     private static func readRequestBody(_ request: URLRequest) -> Data? {
         if let body = request.httpBody { return body }
         guard let stream = request.httpBodyStream else { return nil }
@@ -787,6 +1008,30 @@ private final class MockHTTPTTSURLProtocol: URLProtocol, @unchecked Sendable {
 }
 
 private final class MockSummaryURLProtocol: URLProtocol, @unchecked Sendable {
+    nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let handler = Self.handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        do {
+            let (response, data) = try handler(request)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+}
+
+private final class MockSummarySSEURLProtocol: URLProtocol, @unchecked Sendable {
     nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
 
     override class func canInit(with request: URLRequest) -> Bool { true }

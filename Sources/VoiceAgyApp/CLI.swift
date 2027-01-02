@@ -312,11 +312,14 @@ enum CLI {
             break
         case .stop:
             _ = IPCClient.send(IPCRequest(cmd: "stop"), timeoutMs: 250)
+        case .prewarm:
+            _ = IPCClient.send(IPCRequest(cmd: "prewarm"), timeoutMs: 150)
         case .speak(let payload):
+            let needsRawText = cfg.speechMode == .aiSummary && !payload.hasExplicitSpokenTag
             let req = IPCRequest(
                 cmd: "speak",
                 text: payload.cleanedText,
-                rawText: payload.rawText,
+                rawText: needsRawText ? payload.rawText : nil,
                 title: payload.title,
                 source: payload.source,
                 eventKind: payload.eventKind,
@@ -604,12 +607,12 @@ enum CLI {
     private static func runBar(action: String) -> Int32 {
         switch action {
         case "stop":
-            if IPCClient.send(IPCRequest(cmd: "quit"), timeoutMs: 400)?.ok == true {
-                for _ in 0..<20 {
-                    usleep(50_000)
-                    if IPCClient.send(IPCRequest(cmd: "ping"), timeoutMs: 120)?.ok != true {
-                        break
-                    }
+            if let resp = IPCClient.send(IPCRequest(cmd: "quit"), timeoutMs: 400), resp.ok {
+                if let msg = resp.message,
+                   msg.hasPrefix("quitting:"),
+                   let pid = Int32(msg.dropFirst("quitting:".count)),
+                   pid > 0 {
+                    waitForProcessExit(pid: pid, timeoutMs: 1200)
                 }
                 print("已关闭 VoiceAgy 菜单栏图标")
                 return 0
@@ -628,6 +631,7 @@ enum CLI {
             for line in output.split(whereSeparator: \.isNewline) {
                 if let pid = Int32(line.trimmingCharacters(in: .whitespaces)), pid != selfPID {
                     kill(pid, SIGTERM)
+                    waitForProcessExit(pid: pid, timeoutMs: 800)
                 }
             }
             print("已关闭 VoiceAgy 菜单栏图标")
@@ -693,23 +697,50 @@ enum CLI {
         }
     }
 
+    private static func waitForProcessExit(pid: Int32, timeoutMs: Int) {
+        let kq = kqueue()
+        guard kq >= 0 else { return }
+        defer { close(kq) }
+        var change = kevent(
+            ident: UInt(pid),
+            filter: Int16(EVFILT_PROC),
+            flags: UInt16(EV_ADD | EV_ONESHOT),
+            fflags: UInt32(NOTE_EXIT),
+            data: 0,
+            udata: nil
+        )
+        var event = kevent()
+        var ts = timespec(tv_sec: timeoutMs / 1000, tv_nsec: (timeoutMs % 1000) * 1_000_000)
+        _ = kevent(kq, &change, 1, &event, 1, &ts)
+    }
+
     private static func speakBlockingSync(_ text: String, config: VoiceConfig) -> Int32 {
-        let done = DispatchSemaphore(value: 0)
+        let mainRunLoop = CFRunLoopGetMain()
         var errMsg = ""
+        let finished = LockBox(false)
         Task { @MainActor in
             let engine = SpeechEngine()
             await engine.speakAndWait(text, config: config)
             errMsg = engine.lastError
-            done.signal()
+            finished.set(true)
+            CFRunLoopStop(mainRunLoop)
         }
-        while done.wait(timeout: .now() + 0.02) == .timedOut {
-            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        while !finished.get() {
+            CFRunLoopRun()
         }
         if !errMsg.isEmpty {
             fputs("播报警告: \(errMsg)\n", stderr)
             return config.fallbackToSay ? 0 : 1
         }
         return 0
+    }
+
+    private final class LockBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: Bool
+        init(_ value: Bool) { self.value = value }
+        func get() -> Bool { lock.lock(); defer { lock.unlock() }; return value }
+        func set(_ v: Bool) { lock.lock(); value = v; lock.unlock() }
     }
 
     private static func notifyDaemonReload() {

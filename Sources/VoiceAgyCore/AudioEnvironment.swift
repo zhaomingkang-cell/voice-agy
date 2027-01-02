@@ -1,6 +1,7 @@
 import AppKit
 import CoreAudio
 import Foundation
+import os
 
 public struct AudioEnvironmentSnapshot: Equatable, Sendable {
     public let headphonesConnected: Bool
@@ -60,6 +61,238 @@ public enum ScenePolicyEvaluator {
         }
 
         return .speakAndBanner
+    }
+}
+
+/// Event-driven audio & foreground monitor backed by CoreAudio property listeners and NSWorkspace notifications.
+/// Hot-path `currentSnapshot(targetBundleIDs:)` is a ~10ns lock-protected memory read with zero Mach RPCs.
+public final class AudioEnvironmentMonitor: @unchecked Sendable {
+    private struct CachedState {
+        var headphonesConnected: Bool = false
+        var microphoneInUse: Bool = false
+        var frontmostBundleID: String?
+    }
+
+    private let state = OSAllocatedUnfairLock<CachedState>(initialState: CachedState())
+    private let listenerQueue = DispatchQueue(label: "com.voice-agy.audio-monitor", qos: .utility)
+
+    private var defaultOutputListener: AudioObjectPropertyListenerBlock?
+    private var devicesListener: AudioObjectPropertyListenerBlock?
+    private var outputDataSourceListener: AudioObjectPropertyListenerBlock?
+    private var observedOutputDevice: AudioDeviceID = kAudioObjectUnknown
+    private var inputDeviceListeners: [(AudioDeviceID, AudioObjectPropertyScope, AudioObjectPropertyListenerBlock)] = []
+    private var workspaceObserver: NSObjectProtocol?
+    private var started = false
+
+    public init() {}
+
+    deinit {
+        stop()
+    }
+
+    public func start() {
+        listenerQueue.sync {
+            guard !started else { return }
+            started = true
+            refreshHeadphonesLocked()
+            refreshMicrophoneLocked()
+            attachSystemListenersLocked()
+            reattachDeviceListenersLocked()
+        }
+
+        // Initialize & observe frontmost application on main thread.
+        let initialFront = AudioEnvironmentDetector.frontmostBundleIdentifier()
+        state.withLock { $0.frontmostBundleID = initialFront }
+
+        workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            let bundleID = app?.bundleIdentifier
+            self?.state.withLock { $0.frontmostBundleID = bundleID }
+        }
+    }
+
+    public func stop() {
+        if let obs = workspaceObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            workspaceObserver = nil
+        }
+        listenerQueue.sync {
+            guard started else { return }
+            started = false
+            detachAllListenersLocked()
+        }
+    }
+
+    /// Reads cached audio/foreground snapshot in ~10ns with zero IPC/RPC overhead.
+    @inline(__always)
+    public func currentSnapshot(targetBundleIDs: [String]) -> AudioEnvironmentSnapshot {
+        let s = state.withLock { $0 }
+        let isFrontmost: Bool
+        if let frontID = s.frontmostBundleID {
+            isFrontmost = targetBundleIDs.contains { $0.caseInsensitiveCompare(frontID) == .orderedSame }
+        } else {
+            isFrontmost = false
+        }
+        return AudioEnvironmentSnapshot(
+            headphonesConnected: s.headphonesConnected,
+            microphoneInUse: s.microphoneInUse,
+            targetAppFrontmost: isFrontmost,
+            frontmostBundleID: s.frontmostBundleID
+        )
+    }
+
+    private func refreshHeadphonesLocked() {
+        let connected = AudioEnvironmentDetector.isHeadphonesConnected()
+        state.withLock { $0.headphonesConnected = connected }
+    }
+
+    private func refreshMicrophoneLocked() {
+        let inUse = AudioEnvironmentDetector.isMicrophoneInUse()
+        state.withLock { $0.microphoneInUse = inUse }
+    }
+
+    private func attachSystemListenersLocked() {
+        var defaultOutAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let outBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self else { return }
+            self.refreshHeadphonesLocked()
+            self.reattachOutputDataSourceListenerLocked()
+        }
+        defaultOutputListener = outBlock
+        AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &defaultOutAddr,
+            listenerQueue,
+            outBlock
+        )
+
+        var devicesAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let devBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self else { return }
+            self.refreshHeadphonesLocked()
+            self.refreshMicrophoneLocked()
+            self.reattachDeviceListenersLocked()
+        }
+        devicesListener = devBlock
+        AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &devicesAddr,
+            listenerQueue,
+            devBlock
+        )
+    }
+
+    private func reattachDeviceListenersLocked() {
+        reattachOutputDataSourceListenerLocked()
+
+        // Detach old input listeners
+        for (dev, scope, block) in inputDeviceListeners {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+                mScope: scope,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(dev, &addr, listenerQueue, block)
+        }
+        inputDeviceListeners.removeAll(keepingCapacity: true)
+
+        for device in AudioEnvironmentDetector.allAudioDeviceIDs() {
+            let inputChannels = AudioEnvironmentDetector.channelCount(of: device, scope: kAudioDevicePropertyScopeInput)
+            guard inputChannels > 0 else { continue }
+            let outputChannels = AudioEnvironmentDetector.channelCount(of: device, scope: kAudioDevicePropertyScopeOutput)
+            let scope = (outputChannels == 0) ? kAudioObjectPropertyScopeGlobal : kAudioDevicePropertyScopeInput
+
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+                mScope: scope,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                self?.refreshMicrophoneLocked()
+            }
+            if AudioObjectAddPropertyListenerBlock(device, &addr, listenerQueue, block) == noErr {
+                inputDeviceListeners.append((device, scope, block))
+            }
+        }
+    }
+
+    private func reattachOutputDataSourceListenerLocked() {
+        if observedOutputDevice != kAudioObjectUnknown, let oldBlock = outputDataSourceListener {
+            var oldAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyDataSource,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(observedOutputDevice, &oldAddr, listenerQueue, oldBlock)
+            observedOutputDevice = kAudioObjectUnknown
+            outputDataSourceListener = nil
+        }
+
+        guard let outDev = AudioEnvironmentDetector.defaultOutputDeviceID() else { return }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDataSource,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.refreshHeadphonesLocked()
+        }
+        if AudioObjectAddPropertyListenerBlock(outDev, &addr, listenerQueue, block) == noErr {
+            observedOutputDevice = outDev
+            outputDataSourceListener = block
+        }
+    }
+
+    private func detachAllListenersLocked() {
+        if let outBlock = defaultOutputListener {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, listenerQueue, outBlock)
+            defaultOutputListener = nil
+        }
+        if let devBlock = devicesListener {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDevices,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, listenerQueue, devBlock)
+            devicesListener = nil
+        }
+        if observedOutputDevice != kAudioObjectUnknown, let oldBlock = outputDataSourceListener {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyDataSource,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(observedOutputDevice, &addr, listenerQueue, oldBlock)
+            observedOutputDevice = kAudioObjectUnknown
+            outputDataSourceListener = nil
+        }
+        for (dev, scope, block) in inputDeviceListeners {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+                mScope: scope,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(dev, &addr, listenerQueue, block)
+        }
+        inputDeviceListeners.removeAll()
     }
 }
 
@@ -152,7 +385,7 @@ public enum AudioEnvironmentDetector {
 
     // MARK: - CoreAudio Helpers
 
-    private static func defaultOutputDeviceID() -> AudioDeviceID? {
+    static func defaultOutputDeviceID() -> AudioDeviceID? {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDefaultOutputDevice,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -172,7 +405,7 @@ public enum AudioEnvironmentDetector {
         return deviceID
     }
 
-    private static func allAudioDeviceIDs() -> [AudioDeviceID] {
+    static func allAudioDeviceIDs() -> [AudioDeviceID] {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDevices,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -242,7 +475,7 @@ public enum AudioEnvironmentDetector {
         return cfName as String
     }
 
-    private static func channelCount(of deviceID: AudioDeviceID, scope: AudioObjectPropertyScope) -> Int {
+    static func channelCount(of deviceID: AudioDeviceID, scope: AudioObjectPropertyScope) -> Int {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyStreamConfiguration,
             mScope: scope,
@@ -252,6 +485,18 @@ public enum AudioEnvironmentDetector {
         guard AudioObjectGetPropertyDataSize(deviceID, &address, 0, nil, &size) == noErr,
               size >= MemoryLayout<AudioBufferList>.size else {
             return 0
+        }
+
+        // Stack allocation avoids heap malloc/free for common AudioBufferLists (<= 512 bytes).
+        if size <= 512 {
+            return withUnsafeTemporaryAllocation(byteCount: Int(size), alignment: MemoryLayout<AudioBufferList>.alignment) { rawBuf in
+                guard let base = rawBuf.baseAddress,
+                      AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, base) == noErr else {
+                    return 0
+                }
+                let bufferList = base.assumingMemoryBound(to: AudioBufferList.self)
+                return UnsafeMutableAudioBufferListPointer(bufferList).reduce(0) { $0 + Int($1.mNumberChannels) }
+            }
         }
 
         let rawPtr = UnsafeMutableRawPointer.allocate(
@@ -265,8 +510,7 @@ public enum AudioEnvironmentDetector {
         }
 
         let bufferList = rawPtr.assumingMemoryBound(to: AudioBufferList.self)
-        let buffers = UnsafeMutableAudioBufferListPointer(bufferList)
-        return buffers.reduce(0) { $0 + Int($1.mNumberChannels) }
+        return UnsafeMutableAudioBufferListPointer(bufferList).reduce(0) { $0 + Int($1.mNumberChannels) }
     }
 
     private static func isDeviceRunningSomewhere(_ deviceID: AudioDeviceID, scope: AudioObjectPropertyScope) -> Bool? {

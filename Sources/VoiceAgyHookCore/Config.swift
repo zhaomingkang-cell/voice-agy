@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public enum VoiceEngine: String, Codable, CaseIterable, Sendable {
@@ -423,6 +424,33 @@ public struct VoiceConfig: Codable, Equatable, Sendable {
         case .macOSSay: return sayVoice
         case .customHTTP: return httpTTSVoice
         }
+    }
+
+    public struct FileStatSignature: Equatable, Sendable {
+        public let mtimeSec: Int
+        public let mtimeNsec: Int
+        public let ino: UInt64
+        public let size: Int64
+
+        public init(mtimeSec: Int, mtimeNsec: Int, ino: UInt64, size: Int64) {
+            self.mtimeSec = mtimeSec
+            self.mtimeNsec = mtimeNsec
+            self.ino = ino
+            self.size = size
+        }
+    }
+
+    public static func fileSignature(at url: URL = VoicePaths.stateURL()) -> FileStatSignature? {
+        var st = stat()
+        guard url.path.withCString({ stat($0, &st) }) == 0 else {
+            return nil
+        }
+        return FileStatSignature(
+            mtimeSec: st.st_mtimespec.tv_sec,
+            mtimeNsec: st.st_mtimespec.tv_nsec,
+            ino: UInt64(st.st_ino),
+            size: Int64(st.st_size)
+        )
     }
 
     public static func load(from url: URL = VoicePaths.stateURL()) -> VoiceConfig {

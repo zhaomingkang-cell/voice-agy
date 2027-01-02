@@ -12,7 +12,9 @@
   - **macOS 原生**：`AVSpeechSynthesizer` 离线零延迟，动态扫描标准/增强/高阶系统语音，支持一键跳转系统设置下载免费增强中文语音。
   - **HTTP TTS**：纯 `URLSession` 对接 OpenAI 兼容 `/v1/audio/speech`，本机地址强制直连绕过代理，内置 `mlx-audio` / `kokoro-fastapi` / `OpenAI TTS` 预设与连通测试，可选 API Key 存 Keychain。
 - **智能摘要、防打扰与视觉横幅**：支持 `<spoken>` 标签 → Apple `FoundationModels` / 兼容本地 LLM → 结论优先启发式三级摘要；基于 `CoreAudio` + `AppKit` 实现会议占麦静音、仅耳机、前台策略与多任务顺序排队，并通过非抢焦点 `NSPanel` 展示桌面视觉横幅。
-- **单二进制入口**：`dist/VoiceAgy.app/Contents/MacOS/VoiceAgy` 无参数启动即常驻菜单栏（`LSUIElement = true`）；带子命令（`hook` / `on` / `off` / `stop` / `skip` / `pause` / `replay` / `status` / `summary` / `http-tts` / `banner` / `dnd` 等）则走无头 CLI，完全不初始化 AppKit。
+- **双入口架构**：
+  - `dist/VoiceAgy.app/Contents/MacOS/VoiceAgy` 无参数启动即常驻菜单栏（`LSUIElement = true`），保留带参 CLI 兼容；
+  - `dist/VoiceAgy.app/Contents/MacOS/voice-agy-cli`（`~/.local/bin/voice-agy` 软链）仅依赖 `VoiceAgyHookCore`（零 AppKit/SwiftUI/AVFoundation/CoreAudio），专用于毫秒级 Hook 与高频 CLI，需音频/Keychain 的慢命令透明 `execv` 回主程序。
 
 ## 目录结构
 
@@ -22,31 +24,38 @@ README.md
 docs/
   GUIDE.md                 # 小白使用说明与高频场景配置
 Sources/
-  VoiceAgyCore/
-    Config.swift           # VoiceConfig 持久化 (~/.config/voice-agy/state.json) 与路径解析
-    Cleaner.swift          # 口语化 Markdown 清洗、4 种播报模式、<spoken> 提取与短首句分块
-    Transcript.swift       # transcript.jsonl 尾部倒序读取与 truncated_fields 回退
-    EdgeDRM.swift          # Edge-TTS v2 Sec-MS-GEC (CS64 + SHA-256) 与时钟校准
-    EdgeTTS.swift          # 原生 WebSocket 流式合成、全量音色拉取缓存与超时控制
-    OpenAICompatibleTTS.swift # OpenAI /v1/audio/speech 兼容客户端、预设与连通测试
-    SpeechSummarizer.swift # 三级异步口语摘要（<spoken> / Apple FM / 兼容 LLM / 启发式）
-    AudioEnvironment.swift # CoreAudio 耳机/占麦探测、前台应用检测与防打扰策略
+  VoiceAgyHookCore/        # 零 UI/音频依赖热路径核心（仅 Foundation + Darwin）
+    Config.swift           # VoiceConfig 持久化、stat 变更签名与路径解析
+    Cleaner.swift          # 单趟 UTF-8 状态机清洗、4 种模式、<spoken> 提取与流式分段
+    Transcript.swift       # 64KB pread 倒序字节扫描 + memmem 预筛与 truncated_fields 回退
+    HookHandler.swift      # Stop / PreToolUse / PreInvocation 分发（含 Edge 预热）
+    IPC.swift              # 非阻塞 kqueue Unix Domain Socket 服务与 poll 客户端
+  VoiceAgyCore/            # 音频、网络与系统集成层（@_exported import VoiceAgyHookCore）
+    Exports.swift
+    EdgeDRM.swift          # Edge-TTS v2 Sec-MS-GEC、POSIX gmtime_r 与零分配 Hex
+    EdgeTTS.swift          # 预热 WS 连接池、Happy Eyeballs 竞速、流式帧切片与音色缓存
+    OpenAICompatibleTTS.swift # Keep-Alive /v1/audio/speech 流式客户端、预设与连通测试
+    StreamingAudioPlayer.swift # AudioFileStream + AudioQueue 实时流式播放器（缓冲池复用）
+    SpeechSummarizer.swift # 清洗优先 + SSE 流式三级口语摘要（含流式 <think> 过滤）
+    AudioEnvironment.swift # 事件驱动 CoreAudio/NSWorkspace 监控与防打扰策略
     KeychainStore.swift    # macOS Keychain API Key 存取封装
-    SpeechEngine.swift     # 三引擎统一播报、多任务顺序排队与暂停/跳过/重播
-    HookHandler.swift      # Stop / PreToolUse / PreInvocation 纯函数分发与来源提取
-    IPC.swift              # POSIX Unix Domain Socket (~/.config/voice-agy/daemon.sock)
+    SpeechEngine.swift     # 统一流式播报、无缝多段续播、多任务队列与暂停/跳过/重播
+  VoiceAgyCLI/
+    main.swift             # 轻量无头 CLI / Hook 入口（kqueue EVFILT_PROC 等待退出）
   VoiceAgyApp/
-    main.swift             # 统一分发无头 CLI / Hook 与菜单栏 App
-    CLI.swift              # voice-agy 命令行接口
-    AppStore.swift         # 状态管理、IPC 服务端、防打扰分流与开机自启
-    BannerManager.swift    # 非抢焦点 NSPanel 悬浮横幅生命周期与自动消失
+    main.swift             # 菜单栏 App 与兼容 CLI 分发
+    CLI.swift              # 完整命令行实现
+    AppStore.swift         # 状态管理、IPC 服务端、防抖落盘与异步系统音色扫描
+    BannerManager.swift    # 非抢焦点 NSPanel 悬浮横幅（单次截止睡眠无轮询）
     BannerView.swift       # SwiftUI 磨砂玻璃桌面视觉横幅卡片
-    MenuBarView.swift      # 320pt 紧凑双标签菜单栏弹窗（控制 / 设置）
+    MenuBarView.swift      # 320pt 紧凑双标签菜单栏弹窗（隔离播放态重绘）
+  VoiceAgyBench/
+    main.swift             # Release 性能微基准与实时 Edge-TTS TTFA 探测
 Tests/
   VoiceAgyCoreTests/
     VoiceAgyCoreTests.swift
 scripts/
-  build_app.sh             # release 打包 dist/VoiceAgy.app、Ad-hoc 签名并软链 ~/.local/bin/voice-agy
+  build_app.sh             # release 打包 VoiceAgy + voice-agy-cli、签名并软链 ~/.local/bin/voice-agy
 ```
 
 ## 常用开发与验证命令

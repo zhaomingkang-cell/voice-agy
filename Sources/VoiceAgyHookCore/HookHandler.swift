@@ -28,6 +28,7 @@ public struct HookSpeechPayload: Equatable, Sendable {
 public enum HookEventAction: Equatable, Sendable {
     case none
     case stop
+    case prewarm
     case speak(HookSpeechPayload)
 }
 
@@ -46,7 +47,7 @@ public enum HookHandler {
 
     public static func handlePayload(_ data: Data, config: VoiceConfig) -> HookAction {
         switch handleEvent(data, config: config) {
-        case .none:
+        case .none, .prewarm:
             return .none
         case .stop:
             return .stop
@@ -66,9 +67,15 @@ public enum HookHandler {
 
         switch event {
         case "PreInvocation":
-            guard config.interruptOnNewTurn else { return .none }
             let invocationNum = (payload["invocationNum"] as? Int) ?? 0
-            return invocationNum == 0 ? .stop : .none
+            guard invocationNum == 0 else { return .none }
+            if config.interruptOnNewTurn {
+                return .stop
+            }
+            if config.enabled && config.engine == .edgeTTS {
+                return .prewarm
+            }
+            return .none
 
         case "PreToolUse":
             guard config.enabled, config.notifyOnQuestion else { return .none }
@@ -117,25 +124,16 @@ public enum HookHandler {
                 }
                 let reply = TranscriptReader.extractLatestReply(from: transcriptPath)
                 guard !reply.isEmpty else { return .none }
-                if config.preferSpokenTag, let explicitSpoken = TextCleaner.extractSpokenTag(from: reply) {
-                    return .speak(HookSpeechPayload(
-                        cleanedText: explicitSpoken,
-                        rawText: reply,
-                        title: "回复完成",
-                        source: source,
-                        eventKind: .reply,
-                        hasExplicitSpokenTag: true
-                    ))
-                }
-                let spoken = TextCleaner.cleanMarkdownForSpeech(reply, config: config)
-                guard !spoken.isEmpty else { return .none }
+                // Single-pass analysis: extracts <spoken> tag and cleans markdown once.
+                let analysis = TextCleaner.analyzeForSpeech(reply, config: config)
+                guard !analysis.cleanedText.isEmpty else { return .none }
                 return .speak(HookSpeechPayload(
-                    cleanedText: spoken,
+                    cleanedText: analysis.cleanedText,
                     rawText: reply,
                     title: "回复完成",
                     source: source,
                     eventKind: .reply,
-                    hasExplicitSpokenTag: false
+                    hasExplicitSpokenTag: analysis.hasExplicitSpokenTag
                 ))
             }
             if reason == "ERROR" {

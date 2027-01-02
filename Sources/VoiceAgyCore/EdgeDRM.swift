@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public enum EdgeDRM {
@@ -18,6 +19,25 @@ public enum EdgeDRM {
     private static let winEpoch: Double = 11_644_473_600
     private static let lock = NSLock()
     private static var clockSkewSeconds: Double = 0.0
+
+    private static let weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+    private static let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    private static let hexUpperASCII: [UInt8] = Array("0123456789ABCDEF".utf8)
+
+    private static let cachedHTTPDateFormatters: [DateFormatter] = {
+        let formats = [
+            "EEE, dd MMM yyyy HH:mm:ss zzz",
+            "EEEE, dd-MMM-yy HH:mm:ss zzz",
+            "EEE MMM d HH:mm:ss yyyy"
+        ]
+        return formats.map { fmt in
+            let f = DateFormatter()
+            f.locale = Locale(identifier: "en_US_POSIX")
+            f.timeZone = TimeZone(secondsFromGMT: 0)
+            f.dateFormat = fmt
+            return f
+        }
+    }()
 
     public static func currentUnixTimestamp() -> Double {
         lock.lock()
@@ -42,17 +62,12 @@ public enum EdgeDRM {
     }
 
     public static func parseHTTPDate(_ value: String) -> Date? {
-        let formats = [
-            "EEE, dd MMM yyyy HH:mm:ss zzz",
-            "EEEE, dd-MMM-yy HH:mm:ss zzz",
-            "EEE MMM d HH:mm:ss yyyy"
-        ]
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        for format in formats {
-            formatter.dateFormat = format
-            if let date = formatter.date(from: value.trimmingCharacters(in: .whitespacesAndNewlines)) {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        for formatter in cachedHTTPDateFormatters {
+            if let date = formatter.date(from: trimmed) {
                 return date
             }
         }
@@ -61,22 +76,47 @@ public enum EdgeDRM {
 
     public static func generateMUID() -> String {
         var bytes = [UInt8](repeating: 0, count: 16)
-        for idx in bytes.indices {
-            bytes[idx] = UInt8.random(in: 0...255)
-        }
-        return bytes.map { String(format: "%02X", $0) }.joined()
+        arc4random_buf(&bytes, bytes.count)
+        return bytesToUpperHex(bytes)
     }
 
     public static func generateConnectID() -> String {
         UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
     }
 
+    /// Zero-ICU-allocation POSIX `gmtime_r` formatter matching JS `Date.toUTCString()` format:
+    /// `"EEE MMM dd yyyy HH:mm:ss GMT+0000 (Coordinated Universal Time)"`
     public static func jsUTCDateString(date: Date = Date()) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.dateFormat = "EEE MMM dd yyyy HH:mm:ss 'GMT+0000 (Coordinated Universal Time)'"
-        return formatter.string(from: date)
+        var t = time_t(floor(date.timeIntervalSince1970))
+        var utc = tm()
+        gmtime_r(&t, &utc)
+        let wday = Int(utc.tm_wday)
+        let mon = Int(utc.tm_mon)
+        let day = Int(utc.tm_mday)
+        let year = Int(utc.tm_year) + 1900
+        let hour = Int(utc.tm_hour)
+        let min = Int(utc.tm_min)
+        let sec = Int(utc.tm_sec)
+        let wStr = (0..<7).contains(wday) ? weekdays[wday] : "Thu"
+        let mStr = (0..<12).contains(mon) ? months[mon] : "Jan"
+        return "\(wStr) \(mStr) \(twoDigit(day)) \(year) \(twoDigit(hour)):\(twoDigit(min)):\(twoDigit(sec)) GMT+0000 (Coordinated Universal Time)"
+    }
+
+    @inline(__always)
+    private static func twoDigit(_ n: Int) -> String {
+        if n < 10 { return "0\(n)" }
+        return "\(n)"
+    }
+
+    @inline(__always)
+    private static func bytesToUpperHex(_ bytes: [UInt8]) -> String {
+        var out = [UInt8](repeating: 0, count: bytes.count * 2)
+        for i in 0..<bytes.count {
+            let b = bytes[i]
+            out[i * 2] = hexUpperASCII[Int(b >> 4)]
+            out[i * 2 + 1] = hexUpperASCII[Int(b & 0x0F)]
+        }
+        return String(decoding: out, as: UTF8.self)
     }
 
     public static func generateSecMsGEC(unixTimestamp: Double? = nil) -> String {
@@ -98,9 +138,7 @@ public enum EdgeDRM {
             UInt8(truncatingIfNeeded: cs1 >> 16),
             UInt8(truncatingIfNeeded: cs1 >> 24),
         ]
-        let csHex = csBytes.map { String(format: "%02X", $0) }.joined()
-        let shaHex = digest.map { String(format: "%02X", $0) }.joined()
-        return "\(csHex)-\(shaHex)"
+        return "\(bytesToUpperHex(csBytes))-\(bytesToUpperHex(digest))"
     }
 
     // MARK: - v2 Token Digest (exact port of edge_tts/drm.py)

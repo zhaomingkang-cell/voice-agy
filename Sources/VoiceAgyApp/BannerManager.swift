@@ -12,6 +12,7 @@ final class BannerManager: ObservableObject {
     private var dismissTask: Task<Void, Never>?
     private var isHovering = false
     private var remainingDuration: Double = 6.0
+    private var timerStartedAt: ContinuousClock.Instant?
 
     private static let cardWidth: CGFloat = 376 // 360 card + 8px shadow padding on each side
 
@@ -24,6 +25,7 @@ final class BannerManager: ObservableObject {
         currentPayload = payload
         remainingDuration = VoiceConfig.clampBannerDuration(duration)
         isHovering = false
+        timerStartedAt = nil
 
         let panel = ensurePanel()
         let host: NSHostingView<AnyView>
@@ -58,7 +60,7 @@ final class BannerManager: ObservableObject {
             panel.orderFrontRegardless()
         }
 
-        startDismissTimer()
+        scheduleSingleShotDismiss()
     }
 
     func updateContent(_ contentView: AnyView, position: BannerPosition) {
@@ -73,16 +75,29 @@ final class BannerManager: ObservableObject {
     }
 
     func setHovering(_ hovering: Bool) {
-        let wasHovering = isHovering
+        guard hovering != isHovering else { return }
         isHovering = hovering
-        if wasHovering && !hovering && remainingDuration < 1.8 {
-            remainingDuration = 1.8
+        if hovering {
+            if let started = timerStartedAt {
+                let d = started.duration(to: .now)
+                let elapsed = Double(d.components.seconds) + Double(d.components.attoseconds) / 1e18
+                remainingDuration = max(0, remainingDuration - elapsed)
+            }
+            timerStartedAt = nil
+            dismissTask?.cancel()
+            dismissTask = nil
+        } else if isVisible {
+            if remainingDuration < 1.8 {
+                remainingDuration = 1.8
+            }
+            scheduleSingleShotDismiss()
         }
     }
 
     func dismiss() {
         dismissTask?.cancel()
         dismissTask = nil
+        timerStartedAt = nil
         isHovering = false
         guard let panel, isVisible else {
             currentPayload = nil
@@ -102,21 +117,19 @@ final class BannerManager: ObservableObject {
         })
     }
 
-    private func startDismissTimer() {
+    /// Event-driven single deadline sleep (0 Hz idle wakeups vs previous 5 Hz polling loop).
+    private func scheduleSingleShotDismiss() {
         dismissTask?.cancel()
+        dismissTask = nil
+        guard !isHovering else { return }
+        let waitSeconds = max(0.05, remainingDuration)
+        timerStartedAt = .now
         dismissTask = Task { [weak self] in
-            let tick: Double = 0.2
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: UInt64(tick * 1_000_000_000))
-                guard let self, !Task.isCancelled else { return }
-                if !self.isHovering {
-                    self.remainingDuration -= tick
-                    if self.remainingDuration <= 0 {
-                        self.dismiss()
-                        return
-                    }
-                }
-            }
+            try? await Task.sleep(for: .milliseconds(Int((waitSeconds * 1000.0).rounded())))
+            guard let self, !Task.isCancelled, !self.isHovering else { return }
+            self.remainingDuration = 0
+            self.timerStartedAt = nil
+            self.dismiss()
         }
     }
 

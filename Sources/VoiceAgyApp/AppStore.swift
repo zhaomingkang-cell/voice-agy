@@ -1,5 +1,4 @@
 import AppKit
-import Combine
 import Foundation
 import SwiftUI
 import VoiceAgyCore
@@ -7,14 +6,32 @@ import VoiceAgyCore
 @MainActor
 final class AppStore: ObservableObject {
     @Published var config: VoiceConfig
-    @Published var edgeVoices: [EdgeVoiceInfo]
-    @Published var systemVoices: [SystemVoiceInfo]
+    @Published var edgeVoices: [EdgeVoiceInfo] {
+        didSet { recomputeFilteredEdgeVoices() }
+    }
+    @Published var systemVoices: [SystemVoiceInfo] = [] {
+        didSet { recomputeFilteredSystemVoices() }
+    }
+    @Published private(set) var filteredEdgeVoices: [EdgeVoiceInfo] = []
+    @Published private(set) var filteredSystemVoices: [SystemVoiceInfo] = []
     @Published var launchAtLogin: Bool
     @Published var isLoadingVoices: Bool = false
     @Published var statusNote: String = ""
     @Published var activeTab: PanelTab = .control
-    @Published var voiceSearch: String = ""
-    @Published var voiceFilter: VoiceFilter = .chinese
+    @Published var voiceSearch: String = "" {
+        didSet {
+            guard oldValue != voiceSearch else { return }
+            recomputeFilteredEdgeVoices()
+            recomputeFilteredSystemVoices()
+        }
+    }
+    @Published var voiceFilter: VoiceFilter = .chinese {
+        didSet {
+            guard oldValue != voiceFilter else { return }
+            recomputeFilteredEdgeVoices()
+            recomputeFilteredSystemVoices()
+        }
+    }
     @Published var summaryAPIKeyInput: String = ""
     @Published var hasSummaryAPIKey: Bool = KeychainStore.hasValue(for: .summaryLLMAPIKey)
     @Published var httpTTSAPIKeyInput: String = ""
@@ -23,9 +40,13 @@ final class AppStore: ObservableObject {
 
     let engine = SpeechEngine()
     let bannerManager = BannerManager()
+    let audioMonitor = AudioEnvironmentMonitor()
+
     @Published var lastBannerPayload: BannerPayload?
     private var ipcServer: IPCServer?
-    private var cancellables: Set<AnyCancellable> = []
+    private var lastConfigSignature: VoiceConfig.FileStatSignature?
+    private var pendingSaveTask: Task<Void, Never>?
+    private var isConfigDirty = false
     private let launchAgentURL: URL
     private let appExecutablePath: String
 
@@ -45,8 +66,8 @@ final class AppStore: ObservableObject {
     init() {
         let loaded = VoiceConfig.load()
         self.config = loaded
+        self.lastConfigSignature = VoiceConfig.fileSignature()
         self.edgeVoices = EdgeTTS.loadCachedVoices()
-        self.systemVoices = SpeechEngine.availableSystemVoices()
 
         let home = FileManager.default.homeDirectoryForCurrentUser
         self.launchAgentURL = home.appendingPathComponent("Library/LaunchAgents/com.voice-agy.menubar.plist")
@@ -54,17 +75,23 @@ final class AppStore: ObservableObject {
             ?? URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path
         self.launchAtLogin = FileManager.default.fileExists(atPath: launchAgentURL.path)
 
-        engine.objectWillChange
-            .sink { [weak self] _ in
-                self?.objectWillChange.send()
-            }
-            .store(in: &cancellables)
+        recomputeFilteredEdgeVoices()
+        recomputeFilteredSystemVoices()
 
         engine.onItemStarted = { [weak self] item in
             self?.showBannerIfEnabled(for: item, mutedReason: nil)
         }
 
+        audioMonitor.start()
         startIPCServer()
+
+        // Scan system voices off MainActor to avoid 46ms launch freeze.
+        Task.detached(priority: .utility) {
+            let voices = SpeechEngine.availableSystemVoices()
+            await MainActor.run { [weak self] in
+                self?.systemVoices = voices
+            }
+        }
 
         Task { [weak self] in
             await self?.refreshEdgeVoices(force: false)
@@ -72,7 +99,73 @@ final class AppStore: ObservableObject {
     }
 
     deinit {
+        pendingSaveTask?.cancel()
+        audioMonitor.stop()
         ipcServer?.stop()
+    }
+
+    private func recomputeFilteredEdgeVoices() {
+        let query = voiceSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let favorites = Set(config.favoriteVoices)
+        filteredEdgeVoices = edgeVoices.filter { voice in
+            let matchesFilter: Bool = {
+                switch voiceFilter {
+                case .chinese: return voice.isChinese
+                case .multilingual: return voice.isMultilingual
+                case .english: return voice.isEnglish
+                case .favorites: return favorites.contains(voice.shortName)
+                case .all: return true
+                }
+            }()
+            guard matchesFilter else { return false }
+            if query.isEmpty { return true }
+            return voice.shortName.lowercased().contains(query)
+                || voice.displaySubtitle.lowercased().contains(query)
+                || voice.friendlyName.lowercased().contains(query)
+        }
+    }
+
+    private func recomputeFilteredSystemVoices() {
+        let query = voiceSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let favorites = Set(config.favoriteVoices)
+        filteredSystemVoices = systemVoices.filter { voice in
+            let matchesFilter: Bool = {
+                switch voiceFilter {
+                case .chinese: return voice.isChinese
+                case .multilingual: return true
+                case .english: return voice.isEnglish
+                case .favorites: return favorites.contains(voice.identifier)
+                case .all: return true
+                }
+            }()
+            guard matchesFilter else { return false }
+            if query.isEmpty { return true }
+            return voice.name.lowercased().contains(query)
+                || voice.language.lowercased().contains(query)
+                || voice.qualityLabel.lowercased().contains(query)
+        }
+    }
+
+    @discardableResult
+    func reloadConfigIfChanged() -> Bool {
+        guard !isConfigDirty else { return false }
+        let currentSig = VoiceConfig.fileSignature()
+        if currentSig == lastConfigSignature {
+            return false
+        }
+        let previousFavorites = config.favoriteVoices
+        let previousEnabled = config.enabled
+        let previousEngine = config.engine
+        config = VoiceConfig.load()
+        lastConfigSignature = currentSig
+        if config.favoriteVoices != previousFavorites {
+            recomputeFilteredEdgeVoices()
+            recomputeFilteredSystemVoices()
+        }
+        if (previousEnabled && !config.enabled) || (previousEngine == .edgeTTS && config.engine != .edgeTTS) {
+            Task { await EdgeTTS.invalidatePool() }
+        }
+        return true
     }
 
     private func startIPCServer() {
@@ -102,12 +195,20 @@ final class AppStore: ObservableObject {
             return IPCResponse(ok: true, state: stateText, message: msg)
 
         case "reload":
-            config = VoiceConfig.load()
-            systemVoices = SpeechEngine.availableSystemVoices()
+            reloadConfigIfChanged()
             return IPCResponse(ok: true, state: engine.playbackState.rawValue, message: "reloaded")
 
+        case "prewarm":
+            reloadConfigIfChanged()
+            if config.enabled && config.engine == .edgeTTS {
+                let mode = config.proxyMode
+                Task { await EdgeTTS.warmUp(proxyMode: mode) }
+                return IPCResponse(ok: true, state: engine.playbackState.rawValue, message: "warming")
+            }
+            return IPCResponse(ok: true, state: engine.playbackState.rawValue, message: "skipped")
+
         case "speak":
-            config = VoiceConfig.load()
+            reloadConfigIfChanged()
             guard config.enabled else {
                 return IPCResponse(ok: true, state: engine.playbackState.rawValue, message: "disabled")
             }
@@ -122,7 +223,8 @@ final class AppStore: ObservableObject {
                 source: request.source,
                 eventKind: kind
             )
-            let snapshot = AudioEnvironmentDetector.currentSnapshot(targetBundleIDs: config.foregroundBundleIDs)
+            // ~10ns event-driven snapshot read (zero Mach RPCs).
+            let snapshot = audioMonitor.currentSnapshot(targetBundleIDs: config.foregroundBundleIDs)
             let decision = ScenePolicyEvaluator.evaluate(
                 snapshot: snapshot,
                 config: config,
@@ -141,32 +243,53 @@ final class AppStore: ObservableObject {
 
             if shouldSummarizeAsync, let rawText = request.rawText {
                 let capturedConfig = config
-                let capturedDecision = decision
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    self.statusNote = "正在提炼口语摘要..."
-                    let result = await SpeechSummarizer.summarize(
-                        rawText: rawText,
-                        fallbackCleanedText: text,
+                statusNote = "正在提炼口语摘要..."
+                let events = SpeechSummarizer.summarizeStream(
+                    rawText: rawText,
+                    fallbackCleanedText: text,
+                    config: capturedConfig
+                )
+                switch decision {
+                case .speakAndBanner:
+                    engine.playStreamingSentences(
+                        item: item,
+                        events: events,
                         config: capturedConfig
-                    )
-                    let finalText = result.text.isEmpty ? text : result.text
-                    let finalItem = SpeechQueueItem(
-                        id: item.id,
-                        text: finalText,
-                        title: item.title,
-                        source: item.source,
-                        eventKind: item.eventKind,
-                        createdAt: item.createdAt
-                    )
-                    if let note = result.fallbackNote, !note.isEmpty {
-                        self.statusNote = "摘要已降级(\(result.tier.rawValue)): \(note)"
-                    } else {
-                        self.statusNote = "摘要完成 (\(result.tier.rawValue))"
+                    ) { [weak self] result in
+                        guard let self else { return }
+                        if let note = result.fallbackNote, !note.isEmpty {
+                            self.statusNote = "摘要已降级(\(result.tier.rawValue)): \(note)"
+                        } else {
+                            self.statusNote = "摘要完成 (\(result.tier.rawValue))"
+                        }
                     }
-                    self.deliverItem(finalItem, decision: capturedDecision, config: capturedConfig)
+                    return IPCResponse(ok: true, state: engine.playbackState.rawValue, message: "summarizing")
+
+                case .bannerOnly(let reason):
+                    Task { @MainActor [weak self] in
+                        var finalResult: SummaryResult?
+                        for await ev in events {
+                            if case .completed(let res) = ev {
+                                finalResult = res
+                            }
+                        }
+                        guard let self, let res = finalResult else { return }
+                        let finalText = res.text.isEmpty ? text : res.text
+                        let finalItem = SpeechQueueItem(
+                            id: item.id,
+                            text: finalText,
+                            title: item.title,
+                            source: item.source,
+                            eventKind: item.eventKind,
+                            createdAt: item.createdAt
+                        )
+                        self.deliverItem(finalItem, decision: decision, config: capturedConfig)
+                    }
+                    return IPCResponse(ok: true, state: engine.playbackState.rawValue, message: "banner_only:\(reason)")
+
+                case .silent:
+                    return IPCResponse(ok: true, state: engine.playbackState.rawValue, message: "silent")
                 }
-                return IPCResponse(ok: true, state: engine.playbackState.rawValue, message: "summarizing")
             }
 
             let deliveryMessage = deliverItem(item, decision: decision, config: config)
@@ -175,17 +298,22 @@ final class AppStore: ObservableObject {
         case "stop":
             engine.stop()
             bannerManager.dismiss()
+            if config.enabled && config.engine == .edgeTTS {
+                let mode = config.proxyMode
+                Task { await EdgeTTS.warmUp(proxyMode: mode) }
+            }
             return IPCResponse(ok: true, state: engine.playbackState.rawValue, message: "stopped")
 
         case "quit":
+            let pid = ProcessInfo.processInfo.processIdentifier
             Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 80_000_000)
+                try? await Task.sleep(for: .milliseconds(60))
                 self?.quitApp()
             }
-            return IPCResponse(ok: true, state: "stopping", message: "quitting")
+            return IPCResponse(ok: true, state: "stopping", message: "quitting:\(pid)")
 
         case "skip":
-            config = VoiceConfig.load()
+            reloadConfigIfChanged()
             engine.skipCurrent(config: config)
             return IPCResponse(ok: true, state: engine.playbackState.rawValue, message: "skipped")
 
@@ -194,7 +322,7 @@ final class AppStore: ObservableObject {
             return IPCResponse(ok: true, state: engine.playbackState.rawValue, message: "queue_cleared")
 
         case "banner_test":
-            config = VoiceConfig.load()
+            reloadConfigIfChanged()
             previewBanner()
             return IPCResponse(ok: true, state: engine.playbackState.rawValue, message: "banner_shown")
 
@@ -207,7 +335,7 @@ final class AppStore: ObservableObject {
             return IPCResponse(ok: true, state: engine.playbackState.rawValue, message: engine.playbackState.rawValue)
 
         case "replay":
-            config = VoiceConfig.load()
+            reloadConfigIfChanged()
             engine.replay(index: 0, config: config)
             return IPCResponse(ok: true, state: engine.playbackState.rawValue, message: "replaying")
 
@@ -257,12 +385,40 @@ final class AppStore: ObservableObject {
         }
     }
 
-    func updateConfig(_ mutate: (inout VoiceConfig) -> Void) {
+    func updateConfig(_ mutate: (inout VoiceConfig) -> Void, debounceSave: Bool = false) {
+        let prevEngine = config.engine
+        let prevEnabled = config.enabled
+        let prevFavorites = config.favoriteVoices
+
         mutate(&config)
         config.synthTimeout = VoiceConfig.clampTimeout(config.synthTimeout)
         config.bannerDuration = VoiceConfig.clampBannerDuration(config.bannerDuration)
         config.summaryTimeout = VoiceConfig.clampSummaryTimeout(config.summaryTimeout)
         config.httpTTSFormat = VoiceConfig.normalizeHTTPTTSFormat(config.httpTTSFormat)
+
+        if config.favoriteVoices != prevFavorites {
+            recomputeFilteredEdgeVoices()
+            recomputeFilteredSystemVoices()
+        }
+        if (prevEnabled && !config.enabled) || (prevEngine == .edgeTTS && config.engine != .edgeTTS) {
+            Task { await EdgeTTS.invalidatePool() }
+        }
+
+        if debounceSave {
+            isConfigDirty = true
+            pendingSaveTask?.cancel()
+            pendingSaveTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(200))
+                guard let self, !Task.isCancelled else { return }
+                self.saveConfig()
+            }
+        } else {
+            saveConfig()
+        }
+    }
+
+    func flushConfigSave() {
+        guard isConfigDirty else { return }
         saveConfig()
     }
 
@@ -328,8 +484,12 @@ final class AppStore: ObservableObject {
     }
 
     func saveConfig() {
+        pendingSaveTask?.cancel()
+        pendingSaveTask = nil
+        isConfigDirty = false
         do {
             try config.save()
+            lastConfigSignature = VoiceConfig.fileSignature()
         } catch {
             statusNote = "保存配置失败"
             VoicePaths.logError("保存配置失败: \(error.localizedDescription)")
@@ -488,8 +648,14 @@ final class AppStore: ObservableObject {
     }
 
     func refreshSystemVoices() {
-        systemVoices = SpeechEngine.availableSystemVoices()
-        statusNote = "已扫描 \(systemVoices.count) 个系统语音"
+        Task.detached(priority: .userInitiated) {
+            let voices = SpeechEngine.availableSystemVoices()
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.systemVoices = voices
+                self.statusNote = "已扫描 \(voices.count) 个系统语音"
+            }
+        }
     }
 
     func openSystemVoiceSettings() {
@@ -547,8 +713,10 @@ final class AppStore: ObservableObject {
     }
 
     func quitApp() {
+        flushConfigSave()
         engine.stop()
         bannerManager.dismiss()
+        audioMonitor.stop()
         ipcServer?.stop()
         NSApplication.shared.terminate(nil)
     }

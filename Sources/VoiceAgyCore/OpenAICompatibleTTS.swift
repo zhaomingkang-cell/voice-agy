@@ -73,6 +73,32 @@ public enum OpenAICompatibleTTS {
         ),
     ]
 
+    // Persistent Keep-Alive URLSession pool (eliminates repeated TCP/TLS handshakes on 127.0.0.1 and remote hosts).
+    private static let directSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpMaximumConnectionsPerHost = 4
+        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForResource = 120
+        cfg.connectionProxyDictionary = [:]
+        return URLSession(configuration: cfg)
+    }()
+
+    private static let systemSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpMaximumConnectionsPerHost = 4
+        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForResource = 120
+        return URLSession(configuration: cfg)
+    }()
+
+    private static func resolveSession(for url: URL, proxyMode: ProxyMode, injected: URLSession?) -> URLSession {
+        if let injected { return injected }
+        if SpeechSummarizer.isLocalhostHost(url.host) || proxyMode == .direct {
+            return directSession
+        }
+        return systemSession
+    }
+
     public static func resolveSpeechURL(from rawBaseURL: String) -> URL? {
         let trimmed = rawBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -112,6 +138,131 @@ public enum OpenAICompatibleTTS {
         let speed: Double
     }
 
+    private static func makeSpeechRequest(
+        text: String,
+        url: URL,
+        model: String,
+        voice: String,
+        responseFormat: String,
+        rate: String,
+        timeout: Double,
+        apiKey: String?
+    ) throws -> URLRequest {
+        let modelName = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let voiceName = voice.trimmingCharacters(in: .whitespacesAndNewlines)
+        let format = VoiceConfig.normalizeHTTPTTSFormat(responseFormat)
+        let payload = SpeechRequestBody(
+            model: modelName.isEmpty ? VoiceConfig.defaultHTTPTTSModel : modelName,
+            input: text,
+            voice: voiceName.isEmpty ? VoiceConfig.defaultHTTPTTSVoice : voiceName,
+            response_format: format,
+            speed: speedMultiplier(fromRatePercent: rate)
+        )
+
+        var req = URLRequest(url: url, timeoutInterval: timeout)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let resolvedKey = (apiKey ?? KeychainStore.read(.httpTTSAPIKey))?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !resolvedKey.isEmpty {
+            req.setValue("Bearer \(resolvedKey)", forHTTPHeaderField: "Authorization")
+        }
+        req.httpBody = try JSONEncoder().encode(payload)
+        return req
+    }
+
+    /// Streams audio bytes live via `URLSession.bytes(for:)` over a persistent Keep-Alive session.
+    public static func synthesizeStream(
+        text: String,
+        baseURL: String,
+        model: String,
+        voice: String,
+        responseFormat: String = VoiceConfig.defaultHTTPTTSFormat,
+        rate: String = "+0%",
+        proxyMode: ProxyMode = .system,
+        timeout: Double = VoiceConfig.defaultSynthTimeout,
+        apiKey: String? = nil,
+        session: URLSession? = nil
+    ) -> AsyncThrowingStream<Data, Error> {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return AsyncThrowingStream { $0.finish() }
+        }
+        guard let url = resolveSpeechURL(from: baseURL) else {
+            return AsyncThrowingStream { $0.finish(throwing: OpenAICompatibleTTSError.invalidURL(baseURL)) }
+        }
+
+        let effectiveTimeout = VoiceConfig.clampTimeout(timeout)
+        let req: URLRequest
+        do {
+            req = try makeSpeechRequest(
+                text: trimmed,
+                url: url,
+                model: model,
+                voice: voice,
+                responseFormat: responseFormat,
+                rate: rate,
+                timeout: effectiveTimeout,
+                apiKey: apiKey
+            )
+        } catch {
+            return AsyncThrowingStream { $0.finish(throwing: error) }
+        }
+
+        let activeSession = resolveSession(for: url, proxyMode: proxyMode, injected: session)
+
+        return AsyncThrowingStream { continuation in
+            let producer = Task {
+                do {
+                    let (bytes, response) = try await activeSession.bytes(for: req)
+                    if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                        var errBytes: [UInt8] = []
+                        errBytes.reserveCapacity(256)
+                        for try await b in bytes {
+                            errBytes.append(b)
+                            if errBytes.count >= 256 { break }
+                        }
+                        let rawDetail = String(decoding: errBytes, as: UTF8.self)
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        let detail = rawDetail.isEmpty ? nil : String(rawDetail.prefix(160))
+                        throw OpenAICompatibleTTSError.httpError(http.statusCode, detail)
+                    }
+
+                    var chunk = Data()
+                    chunk.reserveCapacity(4096)
+                    var emittedAny = false
+                    for try await b in bytes {
+                        if Task.isCancelled {
+                            throw CancellationError()
+                        }
+                        chunk.append(b)
+                        if chunk.count >= 4096 {
+                            emittedAny = true
+                            continuation.yield(chunk)
+                            chunk.removeAll(keepingCapacity: true)
+                        }
+                    }
+                    if !chunk.isEmpty {
+                        emittedAny = true
+                        continuation.yield(chunk)
+                    }
+                    guard emittedAny else {
+                        throw OpenAICompatibleTTSError.emptyAudio
+                    }
+                    continuation.finish()
+                } catch is CancellationError {
+                    continuation.finish(throwing: CancellationError())
+                } catch let urlErr as URLError where urlErr.code == .timedOut {
+                    continuation.finish(throwing: OpenAICompatibleTTSError.timeout(effectiveTimeout))
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in
+                producer.cancel()
+            }
+        }
+    }
+
     public static func synthesizeChunk(
         text: String,
         baseURL: String,
@@ -132,53 +283,24 @@ public enum OpenAICompatibleTTS {
         }
 
         let effectiveTimeout = VoiceConfig.clampTimeout(timeout)
-        let modelName = model.trimmingCharacters(in: .whitespacesAndNewlines)
-        let voiceName = voice.trimmingCharacters(in: .whitespacesAndNewlines)
-        let format = VoiceConfig.normalizeHTTPTTSFormat(responseFormat)
-        let payload = SpeechRequestBody(
-            model: modelName.isEmpty ? VoiceConfig.defaultHTTPTTSModel : modelName,
-            input: trimmed,
-            voice: voiceName.isEmpty ? VoiceConfig.defaultHTTPTTSVoice : voiceName,
-            response_format: format,
-            speed: speedMultiplier(fromRatePercent: rate)
+        let req = try makeSpeechRequest(
+            text: trimmed,
+            url: url,
+            model: model,
+            voice: voice,
+            responseFormat: responseFormat,
+            rate: rate,
+            timeout: effectiveTimeout,
+            apiKey: apiKey
         )
-
-        var req = URLRequest(url: url, timeoutInterval: effectiveTimeout)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if let resolvedKey = (apiKey ?? KeychainStore.read(.httpTTSAPIKey))?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !resolvedKey.isEmpty {
-            req.setValue("Bearer \(resolvedKey)", forHTTPHeaderField: "Authorization")
-        }
-        req.httpBody = try JSONEncoder().encode(payload)
-
-        let activeSession: URLSession
-        let ownsSession: Bool
-        if let session {
-            activeSession = session
-            ownsSession = false
-        } else {
-            let cfg = URLSessionConfiguration.ephemeral
-            cfg.timeoutIntervalForRequest = effectiveTimeout
-            cfg.timeoutIntervalForResource = effectiveTimeout
-            if SpeechSummarizer.isLocalhostHost(url.host) || proxyMode == .direct {
-                cfg.connectionProxyDictionary = [:]
-            }
-            activeSession = URLSession(configuration: cfg)
-            ownsSession = true
-        }
-        defer {
-            if ownsSession {
-                activeSession.finishTasksAndInvalidate()
-            }
-        }
+        let activeSession = resolveSession(for: url, proxyMode: proxyMode, injected: session)
 
         let (data, response) = try await withThrowingTaskGroup(of: (Data, URLResponse).self) { group in
             group.addTask {
                 try await activeSession.data(for: req)
             }
             group.addTask {
-                try await Task.sleep(nanoseconds: UInt64(effectiveTimeout * 1_000_000_000))
+                try await Task.sleep(for: .milliseconds(Int(effectiveTimeout * 1000)))
                 throw OpenAICompatibleTTSError.timeout(effectiveTimeout)
             }
             guard let result = try await group.next() else {
@@ -206,7 +328,7 @@ public enum OpenAICompatibleTTS {
         apiKey: String? = nil,
         session: URLSession? = nil
     ) async -> Result<(latencyMs: Int, byteCount: Int), Error> {
-        let start = Date()
+        let start = ContinuousClock.now
         do {
             let audio = try await synthesizeChunk(
                 text: "测试",
@@ -220,8 +342,9 @@ public enum OpenAICompatibleTTS {
                 apiKey: apiKey,
                 session: session
             )
-            let elapsedMs = max(1, Int((Date().timeIntervalSince(start) * 1000.0).rounded()))
-            return .success((latencyMs: elapsedMs, byteCount: audio.count))
+            let d = start.duration(to: .now)
+            let ms = Double(d.components.seconds) * 1000.0 + Double(d.components.attoseconds) / 1e15
+            return .success((latencyMs: max(1, Int(ms.rounded())), byteCount: audio.count))
         } catch {
             return .failure(error)
         }
